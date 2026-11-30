@@ -8,8 +8,8 @@
 </head>
 <body>
   <!-- Top bar: a status strip, not a connection form. The host opens this
-       workbench for one specific connection, so switching is the exception
-       and lives behind the "切换" button. -->
+       workbench for one specific connection, so the connection is read from the
+       workbench context and the only action here is configuring its endpoint. -->
   <header class="topbar">
     <div class="brand">
       <img src="icon.svg" alt="OPC UA" width="96" height="22" />
@@ -17,28 +17,48 @@
     </div>
 
     <div class="conn-bar">
-      <span id="connName" class="conn-name" title="当前连接">未选择连接</span>
+      <span id="connName" class="conn-name" title="当前工作区">未选择工作区</span>
       <span id="status" class="status">未连接</span>
-      <button id="connToggle" class="conn-toggle" aria-expanded="false"
-              title="切换连接 / 手动填写连接 ID">切换</button>
+      <button id="devBtn" class="dev-btn" aria-expanded="false"
+              title="在这里填写 OPC UA 主机、端口与凭据并连接">设备</button>
     </div>
 
-    <div id="connPanel" class="conn-panel hidden">
-      <label class="cp-row">
-        <span>连接</span>
-        <select id="connSelect" title="选择 OPC UA 连接"></select>
-      </label>
-      <label class="cp-row">
-        <span>连接 ID</span>
-        <input id="connId" type="text" placeholder="手动填写"
-               title="宿主未暴露连接列表时手动填写" />
-      </label>
-      <div class="cp-actions">
-        <button id="useBtn">使用此连接</button>
-        <button id="connClose" class="ghost">关闭</button>
+    <!-- Endpoint configuration lives here, not in the create-connection form:
+         a saved connection is only a named workspace. -->
+    <div id="devPanel" class="dev-panel hidden">
+      <div class="dp-title">
+        <span>OPC UA 设备</span>
+        <button id="devNew" class="ghost dp-new" title="清空表单，新建一台设备">＋ 新建</button>
       </div>
-      <p class="cp-hint hint">填写「连接 ID」后点「使用此连接」优先生效。</p>
+      <div class="dp-body">
+        <ul id="devList" class="dev-list">
+          <li class="dev-empty">还没有设备：填写下方表单后点「保存并连接」。</li>
+        </ul>
+        <form id="devForm" class="dev-form" autocomplete="off" onsubmit="return false">
+          <label class="df-row"><span>名称</span>
+            <input id="devName" type="text" placeholder="1 号产线 PLC" /></label>
+          <label class="df-row"><span>主机</span>
+            <input id="devHost" type="text" placeholder="192.168.1.10" /></label>
+          <label class="df-row"><span>端口</span>
+            <input id="devPort" type="number" min="1" max="65535" value="4840" /></label>
+          <label class="df-row"><span>用户名</span>
+            <input id="devUser" type="text" placeholder="可选" /></label>
+          <label class="df-row"><span>密码</span>
+            <input id="devPass" type="password" placeholder="留空则不修改" /></label>
+          <label class="df-check">
+            <input id="devTrust" type="checkbox" />
+            <span>信任任意服务器证书（不安全，仅内网）</span>
+          </label>
+          <div class="dp-actions">
+            <button id="devSave" type="button">保存并连接</button>
+            <button id="devDisconnect" type="button" class="ghost">断开</button>
+            <button id="devDelete" type="button" class="ghost">删除</button>
+          </div>
+          <p id="devHint" class="hint dp-hint">凭据只保存在本机（混淆存储，非强加密）。</p>
+        </form>
+      </div>
     </div>
+
   </header>
 
   <main class="layout" id="layout">
@@ -46,6 +66,7 @@
     <section class="tree-pane" id="treePane">
       <div class="pane-title">地址空间</div>
       <ul id="tree" class="tree"></ul>
+      <p id="treeHint" class="tree-hint hidden"></p>
     </section>
 
     <div class="splitter" id="splitLeft" role="separator" aria-orientation="vertical"

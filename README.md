@@ -5,8 +5,10 @@
 - 后端：Rust + [`async-opcua`](https://crates.io/crates/async-opcua)（纯 Rust，无需 OpenSSL），自行实现 DBX Sidecar Protocol v1（文档允许用任意语言实现该协议）
 - 前端：沙箱工作台（原生 HTML/CSS/JS，classic script），仅通过 `window.dbxPlugin` Host Bridge 通信
 - 传输：`stdio-jsonl`，JSON-RPC 2.0（stdout 只输出协议消息，日志走 stderr）
+- MCP：`mcp` contribution + `mcp/tools` / `mcp/call` 向内置 Agent 与外部 `dbx` MCP 服务器暴露 OPC UA 工具（工作台本身不内嵌 AI 入口，AI 一律走 DBX 的 AI 面板）
+- 多设备：插件自管设备表（多个 IP/端口/凭据），MCP 工具 `add_device` / `configure_device` / `list_devices` 等可创建、配置、连接设备，读写工具带 `device_id` 指向任意设备；不依赖 DBX 连接中心
 
-> 功能范围：**连接 + 地址空间浏览 + 读 + 写**。未包含方法调用（Call）、订阅监控（Subscription）、历史读数（HistoryRead）。安全策略仅 `None`（匿名或用户名/密码）。
+> 功能范围：**连接 + 地址空间浏览 + 读 + 写**。未包含方法调用（Call）、订阅监控（Subscription）、历史读数（HistoryRead）。安全策略仅 `None`（匿名或用户名/密码）。最低运行环境：DBX ≥ 0.6.60、Host API `^1.4.0`。
 
 ## 目录结构
 
@@ -58,8 +60,8 @@ dbx-plugin package . --target windows-x64 --output-dir dist
 产物（未签名审核候选包）：
 
 ```
-dist/io.github.yuzhi.opcua-0.2.0-<target>.dbxp
-dist/io.github.yuzhi.opcua-0.2.0-<target>.artifact.json
+dist/io.github.yuzhi.opcua-0.3.0-<target>.dbxp
+dist/io.github.yuzhi.opcua-0.3.0-<target>.artifact.json
 ```
 
 ### 升级版本号（必须三处同步）
@@ -82,7 +84,7 @@ dist/io.github.yuzhi.opcua-0.2.0-<target>.artifact.json
 | Git 标签、Release 标题、`.dbx-store.json` 的 `releaseNotes` 首行 | `vX.Y.Z` | 面向人的展示名 |
 | 产物文件名（`.dbxp` / `.artifact.json`） | `<plugin-id>-X.Y.Z-<target>.dbxp` | `dbx-plugin` CLI 默认命名，**不要改名**：商店候选 URL 与签名工作流的逐字节校验都按这个名字生成 |
 
-即：包内与产物一律 `0.2.2`，凡是「说给人听」的地方统一 `v0.2.2`。
+即：包内与产物一律 `0.3.0`，凡是「说给人听」的地方统一 `v0.3.0`。
 
 本地安装测试：在 DBX 插件中心开启「允许安装未签名开发包」后安装该 `.dbxp`。
 
@@ -190,20 +192,28 @@ PR 正文用 `store/PULL_REQUEST.md`（含 capabilities、permissions、data acc
 ## 使用
 
 ### 建立连接
-连接表单由 `connection-provider` contribution 声明，DBX 负责渲染、保存与生命周期管理：
 
-| 字段 | binding | 说明 |
-|------|---------|------|
-| 连接名称 | `name` | 显示名 |
-| 主机 | `host` | 如 `192.168.0.10` |
-| 端口 | `port` | 默认 `4840` |
-| 用户名 | `username` | 可选，留空为匿名 |
-| 密码 | `secret` | 可选，按敏感字段存储 |
+新建连接时**只填一个工作区名称**（与 Modbus 插件一致）：`connection-provider` 只声明 `display_name`（`binding: name`），DBX 负责保存这个命名工作区。
 
-> 安全边界：宿主返回给 UI 的连接列表是**脱敏的**（形如 `{ id, providerId, name, label }`，不含主机、端口、凭据）。因此 UI 不自行发起连接，只使用宿主已建立连接的 `connectionId`。
+OPC UA 主机、端口、用户名、密码与「信任任意证书」都在**工作台顶部的「设备」面板**里配置，存在插件自管的设备表里：
+
+| 设备字段 | 说明 |
+|------|------|
+| 名称 | 显示名，留空用主机名 |
+| 主机 | `192.168.0.10` 或域名（必填） |
+| 端口 | 默认 `4840` |
+| 用户名 / 密码 | 可选，留空为匿名；密码留空表示「不修改已保存的密码」 |
+| 信任任意服务器证书 | 默认关闭，仅内网勾选 |
+
+打开工作台 → 点右上角「设备」→ 填主机/端口 → 「保存并连接」。连接成功后侧车把该设备会话绑定到当前 DBX 连接 id，之后所有 `opcua/*` 调用（浏览/读取/写入）都会自动用这个设备，前端不需要再传地址。
+
+已保存的设备之间切换**点一下列表里的设备名即可**：立刻建会话、刷新地址空间，并按新设备回读点位区；`断开` 只断当前会话，删除才移除配置。只有修改端点/凭据才需要点「保存并连接」——表单有未保存修改时切换会先确认是否丢弃。
+
+> 一台工作区可以保存多台设备（多个 IP）：在「设备」面板左侧列表点选即可切换，切走后旧的会话保留，`删除` 会同时断开会话。
+> 安全边界：宿主返回给 UI 的连接列表是**脱敏的**（形如 `{ id, providerId, name, label }`），凭据只存在于本机设备表（混淆存储，非强加密）与侧车内存中。
 
 ### 界面布局（三栏）
-- **顶部**：状态条。左侧是插件名，右侧显示**当前连接名 + 连接状态**（宿主打开工作区时已指定连接），「切换」按钮展开折叠面板，里面才是连接下拉与手动 `连接 ID`。连接由宿主管理，UI 不自行发起连接。
+- **顶部**：状态条。左侧是插件名，右侧是**当前工作区名 + 连接状态**与「设备」按钮；连接由宿主打开工作区时确定，页面不提供切换入口。
 - **左**：地址空间树（窄栏，默认 236px），加载三个标准根 `Objects` (`i=85`)、`Types` (`i=86`)、`Views` (`i=87`)；按 `HierarchicalReferences` 前向展开，自动翻页 continuation point。
 - **中**：点位区。把左侧树上的 `Variable` 点位**拖动**到这里即加入；拖入 `Object` / `Method` 等非 `Variable` 节点会被拒绝并提示原因。
 - **右**：选中点位的详细信息（NodeId / BrowseName / DisplayName / NodeClass）、当前值（可「读取」）、整行写入表单，以及加入/移出点位区。
@@ -223,7 +233,7 @@ PR 正文用 `store/PULL_REQUEST.md`（含 capabilities、permissions、data acc
 - 写入过程：按钮变「写入中…」并禁用，成功后关闭写入区、自动回读该点、单元格绿色闪烁；失败保留写入区与已填内容，红色闪烁并提示服务器状态码与原因，可直接改完再点。
 - 轮询期间**不会覆盖你正在编辑的卡片**；写入的数据类型由 sidecar 读取该节点的 `DataType` 属性决定（见下节），不依赖本地猜测。
 - 点位区按连接 id 存 `localStorage`，切换连接后自动恢复；`×` 移除，「清空」全清。
-- 轮询失败会停止观察并提示（常见原因是会话未建立，需先在 DBX 中打开该连接以触发 `connection/connect`）。
+- 轮询失败会停止观察并提示（常见原因是设备会话未建立，需先在顶栏「设备」里点选一台设备）。
 
 ## Sidecar 协议
 
@@ -232,14 +242,26 @@ PR 正文用 `store/PULL_REQUEST.md`（含 capabilities、permissions、data acc
 | 方法 | 参数 | 说明 |
 |------|------|------|
 | `plugin/initialize` | `{ host: { protocolVersions } }` | 协议协商与身份上报 |
-| `connection/test` | `{ connection }` | 探测端点后关闭 |
-| `connection/connect` | `{ connection }` | 建立会话，按连接 id 保活 |
+| `connection/test` | `{ connection }` | 连接表单里没有端点，恒返回「工作区可用」 |
+| `connection/connect` | `{ connection }` | 打开命名工作区；无端点时不建会话 |
 | `connection/disconnect` | `{ id }` | 释放会话 |
+| `device/list` | `{ connectionId? }` | 设备列表 + 各设备连接状态 + 当前绑定的 `active` |
+| `device/add` | `{ id, host, port?, username?, password?, trust_insecure? }` | 新增设备（端点在这里配置） |
+| `device/configure` | `{ id, ...要改的字段 }` | 修改设备；改完丢弃旧会话 |
+| `device/remove` | `{ id }` | 删除设备并断开会话、解绑 |
+| `device/connect` | `{ id, connectionId }` | 打开该设备的会话，并绑定到 DBX 连接 id |
+| `device/disconnect` | `{ id, connectionId? }` | 断开会话并解绑 |
 | `opcua/root` | `{ id }` / `{ connectionId }` | 三个标准根 |
 | `opcua/browse` | `{ id, nodeId }` | 子节点列表 |
 | `opcua/read` | `{ id, nodeId }` | 读 `Value` |
 | `opcua/readMany` | `{ id, nodeIds: [...] }` | 一次读多个 `Value`（监视点轮询用，上限 500） |
 | `opcua/write` | `{ id, nodeId, dataType?, value }` | 写标量值，返回 `{ success, status, statusCode, dataType, message }` |
+| `mcp/tools` | `{}` | MCP 工具目录（静态，不建会话、不访问 PLC） |
+| `mcp/call` | `{ tool, arguments, lifecycle? }` | 执行工具，返回 MCP `CallToolResult`：`{ content:[{type:"text",text}], isError }` |
+| `device/list` | `{}` | 列出插件自管设备（含 `connected` 状态，不含密码） |
+| `device/add` | `{ id, host, port?, name?, username?, password?, trust_insecure? }` | 新增设备（MCP 走这条） |
+| `device/configure` | `{ id, ...待改字段 }` | 修改设备配置（改连接参数会丢弃旧会话） |
+| `device/remove` | `{ id }` | 删除设备并断开会话 |
 
 连接 id 同时接受 `id`、`connectionId` 与嵌套 `connection.id`。`nodeIds` 同时接受 `["i=85"]` 与 `[{"nodeId":"i=85"}]`。
 
@@ -255,11 +277,71 @@ PR 正文用 `store/PULL_REQUEST.md`（含 capabilities、permissions、data acc
 
 ### 连接时机
 
-`connection/connect` 会等到 OPC UA 握手（SecureChannel + `CreateSession`）真正完成才返回成功。此前该调用在握手开始前就返回，紧接着发出的第一条读/写请求会概率性失败于 `BadNotConnected: Unable to send request, transport is not connected`；`opcua/*` 方法现在也会等待会话就绪（自动重连窗口内同样适用），超时设为 10s。
+`connection/connect` 打开的是**工作区**：连接表单里没有端点，所以它不再建会话，只返回「工作区已打开」。真正建会话的是工作台的 `device/connect`（以及 MCP 的 `device_id` 路径），它同样会等到 OPC UA 握手（SecureChannel + `CreateSession`）真正完成才返回成功。此前该调用在握手开始前就返回，紧接着发出的第一条读/写请求会概率性失败于 `BadNotConnected: Unable to send request, transport is not connected`；`opcua/*` 方法现在也会等待会话就绪（自动重连窗口内同样适用），超时设为 10s。
+
+## AI 与 MCP 工具
+
+### 工具清单（12 个）
+
+| 工具 | manifest access | 说明 |
+|------|-----------------|------|
+| `roots` | `read` | 列出 `Objects` / `Types` / `Views` 三个标准根 |
+| `browse` | `read` | 子节点，**最多 200 条并标记 `truncated`**；工作台浏览不受此限制 |
+| `read` | `read` | 单节点值、类型、状态码与时间戳 |
+| `read_many` | `read` | 批量读，最多 500 点 |
+| `write` | `write` | 标量写入：`confirm: true` 单次下发（先回读当前值、写后回读校验），也可用两阶段 `preview_token`；标 `destructiveHint: true` |
+| `write_many` | `write` | 批量标量写入（最多 100 点），`confirm: true` 单次下发，逐点独立结果 |
+| `add_device` | `write` | 在插件自管设备表新增设备（id/host/port/凭据） |
+| `configure_device` | `write` | 修改设备配置；改连接参数会丢弃旧会话 |
+| `list_devices` | `read` | 列出所有自管设备（不返回密码）与连接状态 |
+| `remove_device` | `write` | 删除设备并断开会话 |
+| `connect_device` | `write` | 主动连接一个自管设备（读写也会按需自动连接） |
+| `disconnect_device` | `write` | 断开会话但保留设备配置 |
+
+只读工具带 `annotations.readOnlyHint: true`，宿主可直接执行；`write` / `write_many` / 设备管理类工具没有该标注，内置 Agent 会逐次请求用户确认，外部 MCP 需要用户在「设置 → MCP → 能力」中提升访问上限并授权。**12 个工具全部声明为 `read` 或 `write`，没有 `full` 级**，所以在 MCP 能力页选择「读写」上限即可授权全部工具（与 Modbus 插件一致）。工具对外名称为 `opcua__<工具名>`，外部 MCP 为 `dbx_opcua__<工具名>`。
+
+### 两种连接模式
+
+读写类工具（`browse` / `read` / `read_many` / `write` / `write_many`）支持两种连接来源，二选一：
+
+1. **DBX 宿主连接**（不传 `device_id`）：`mcp/call` 接受宿主 `lifecycle.connection` 中的连接并校验 `pluginId` / `providerId`。工具参数里不需要地址、用户名或密码。多个连接打开时宿主注入的 `dbx_connection` 必须与绑定连接一致。
+2. **插件自管设备**（传 `device_id`）：指向 `add_device` 创建的设备，直接连该设备的 IP/端口，完全不依赖 DBX 宿主，因此也适用于外部 MCP 客户端冷启动、没有宿主连接的场景。
+
+sidecar 给每个会话记录连接身份指纹（host/port/user/secret/trust 开关）。无论是哪种模式，身份变化都会丢弃旧会话重连。
+
+### 多设备管理
+
+插件自管设备表存于 `%APPDATA%/dbx-opcua/devices.json`（Windows）或 `$HOME/.config/dbx-opcua/devices.json`。密码做 XOR + hex 混淆存储（**不是强加密**，仅防明文直读，请把它当敏感文件、仅在内网可信环境使用），任何工具输出与日志都不会回显密码，只返回 `hasPassword` 布尔标记。
+
+典型流程（AI / MCP）：
+
+1. `add_device({ id:"plc1", host:"10.0.0.1", port:4840, username:"opc", password:"..." })` — 创建设备
+2. `list_devices()` — 确认设备与连接状态
+3. `read({ device_id:"plc1", node_id:"ns=2;s=Channel1.Temp" })` — 读任意设备的点位
+4. `read_many({ device_id:"plc1", node_ids:[...] })` — 批量读
+5. `configure_device({ id:"plc1", port:4841 })` — 改配置后旧会话自动丢弃
+6. `remove_device({ id:"plc1" })` — 删除
+
+`device_id` 只允许字母、数字、下划线、连字符（1–64 字符）。工作台 UI 的读写仍走 DBX 宿主连接，不受自管设备表影响。
+
+### 两阶段写入
+
+1. 第一次调用 `write` / `write_many` 只传业务参数（`node_id`+`value`，或 `items:[...]`），返回 `executed:false`、当前值、目标类型与 `preview_token`，**不下发到 PLC**。
+2. 第二次用完全相同的业务参数并附 `preview_token` 才真正写入；令牌 5 分钟有效、一次性，连接身份或任一参数变化即作废。
+3. 写后仍执行服务端状态码判定和回读校验；失败返回 `outcome:"rejected"`。网络中断等**结果未知**的场景不会自动重试，提示先用 `read` 核对。
+4. `write_many` 逐点独立写入：某点被拒绝或结果未知不影响其它点，返回 `results:[{ nodeId, outcome, writeResult }]` 与总体 `outcome`。
+
+### 结果治理
+
+结果统一包成 `CallToolResult`；文本超 192 KiB 截断，`password=` / `token=` / `secret=` 等形态会被遮蔽。`preview_token` 与 `hasPassword` 是输出字段，脱敏时保留。
+
+### 工作台不内嵌 AI 入口
+
+工作台只做浏览、读取与写入，不声明 `host.ai`、不调用 `ai.setRecommendations()`，顶栏也没有「AI 分析」按钮。需要 AI 时直接在 DBX 全局 AI 面板里用自然语言提问，Agent 会通过下面这套 MCP 工具读到同一台设备；工具调用与写入确认都由宿主负责。
 
 ## 安全：TLS 与凭据
 
-- **默认校验证书**。连接表单新增「信任任意服务器证书（不安全）」开关，**默认关闭**。关闭时客户端会按 OPC UA 信任库校验服务器证书（链与主机名）；自签证书的设备需在连接表单里显式勾选该开关，或把服务器证书导入信任库。
+- **默认校验证书**。工作台「设备」面板里的「信任任意服务器证书（不安全）」开关**默认关闭**。关闭时客户端会按 OPC UA 信任库校验服务器证书（链与主机名）；自签证书的设备需显式勾选该开关，或把服务器证书导入信任库。
 - **不再默认信任任何证书**。早期版本硬编码了 `trust_server_certs(true)`，会接受任意服务器证书且端点安全策略由服务器决定（可能协商到明文 `SecurityPolicy#None`），在「用户名 / 密码」认证下凭据可被中间人截获。0.2.0 起已移除该默认行为。
 - **客户端密钥**。客户端会生成自签的应用实例密钥对，但写入位于系统临时目录（`dbx-opcua-sidecar-pki`），**不会写入插件安装目录**，且每次运行重新生成。
 - **网络直连**。连接会直接连到你填写的 `opc.tcp://主机:端口`（默认 4840），无代理 / 中转之外的外部请求。

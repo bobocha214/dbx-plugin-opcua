@@ -15,13 +15,24 @@
 //!   * opcua/read               -> Value attribute of a node
 //!   * opcua/readMany           -> Value attribute of many nodes in one round trip
 //!   * opcua/write              -> write a scalar Value to a node
+//!   * mcp/tools                -> MCP tool catalogue for DBX AI / external MCP
+//!   * mcp/call                 -> run a tool, returning an MCP CallToolResult
+//!   * device/list|add|configure|remove -> plugin-managed multi-device registry
 //!
+//! MCP tools support two connection modes: host `lifecycle`, or `device_id`
+//! pointing at the plugin's own registry (managed by add_device/configure_device).
 //! Uses async-opcua (pure Rust, no OpenSSL) so it compiles natively on Windows.
 
+mod devices;
+mod mcp;
+
+use devices::DeviceRegistry;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::Write as IoWrite;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use opcua_client::{ClientBuilder, IdentityToken, Password, Session};
 use opcua_types::*;
@@ -41,6 +52,9 @@ const PROTOCOL_VERSION: u32 = 1;
 struct ConnSession {
     session: Arc<Session>,
     _loop_handle: tokio::task::JoinHandle<StatusCode>,
+    /// Fingerprint of host/port/user/secret/trust flag. MCP calls reuse a
+    /// workbench session only while this still matches the host lifecycle.
+    identity: String,
 }
 
 type Sessions = Arc<Mutex<HashMap<String, ConnSession>>>;
@@ -106,6 +120,19 @@ fn connection_from(params: &Value) -> Result<ConnectionFields, String> {
 
 fn log_err(msg: String) {
     eprintln!("[dbx-opcua-sidecar] error: {}", msg);
+}
+
+/// Stable, non-reversible fingerprint of everything that changes how a session
+/// connects. Used to decide whether an MCP call may reuse an existing session.
+fn connection_identity(conn: &ConnectionFields) -> String {
+    let mut hasher = DefaultHasher::new();
+    conn.host.hash(&mut hasher);
+    conn.port.hash(&mut hasher);
+    conn.username.hash(&mut hasher);
+    conn.password.hash(&mut hasher);
+    conn.secret.hash(&mut hasher);
+    conn.trust_insecure.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// Build an OPC UA endpoint URL + identity token from connection fields.
@@ -222,13 +249,73 @@ fn extract_conn_id(params: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// DBX connection id -> the plugin-managed device session currently chosen on the
+/// page (`device:<device id>`).
+///
+/// A saved OPC UA connection is now just a named workspace: the address and the
+/// credentials are configured inside the workbench, not in the connection form.
+/// Every `opcua/*` call still arrives with the DBX connection id, so this binding
+/// is what turns that id into a live device session.
+static ACTIVE_DEVICE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+fn active_devices() -> &'static Mutex<HashMap<String, String>> {
+    ACTIVE_DEVICE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn bind_active(conn_id: &str, session_key: &str) {
+    if conn_id.is_empty() || session_key.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = active_devices().lock() {
+        guard.insert(conn_id.to_string(), session_key.to_string());
+    }
+}
+
+/// Drop a binding only when it still points at `session_key`: two DBX
+/// connections may legitimately be bound to the same device.
+fn unbind_active(conn_id: &str, session_key: &str) {
+    if let Ok(mut guard) = active_devices().lock() {
+        let still_bound = guard.get(conn_id).map(|v| v == session_key).unwrap_or(false);
+        if still_bound {
+            guard.remove(conn_id);
+        }
+    }
+}
+
+fn unbind_session_everywhere(session_key: &str) {
+    if let Ok(mut guard) = active_devices().lock() {
+        guard.retain(|_, v| v != session_key);
+    }
+}
+
+fn bound_device(conn_id: &str) -> Option<String> {
+    active_devices()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(conn_id).cloned())
+}
+
+/// Resolve a request id (a DBX connection id) to the session key it should use.
+fn resolve_session_key(id: &str) -> String {
+    bound_device(id).unwrap_or_else(|| id.to_string())
+}
+
+/// Live session for a request id, following the page binding. Returns the session
+/// key and the connection identity fingerprint.
+pub(crate) fn active_session(id: &str, sessions: &Sessions) -> Option<(String, String)> {
+    let key = resolve_session_key(id);
+    let guard = sessions.lock().ok()?;
+    guard.get(&key).map(|s| (key, s.identity.clone()))
+}
+
 /// Clone the live session for a connection id out of the lock (so we can await network IO).
 fn clone_session(conn_id: &str, sessions: &Sessions) -> Result<Arc<Session>, String> {
+    let key = resolve_session_key(conn_id);
     let guard = sessions.lock().unwrap();
-    match guard.get(conn_id) {
+    match guard.get(&key) {
         Some(c) => Ok(c.session.clone()),
         None => Err(format!(
-            "Not connected to connection '{}'. Call connection/connect first.",
+            "Not connected to connection '{}'. Select and connect an OPC UA device in the workbench, then retry.",
             conn_id
         )),
     }
@@ -496,6 +583,15 @@ fn handle_initialize(params: &Value) -> Result<Value, String> {
 
 async fn handle_test(params: &Value, _sessions: &Sessions) -> Result<Value, String> {
     let conn = connection_from(params)?;
+    // A workspace connection carries no address any more — the endpoint lives in
+    // the workbench — so "test" only has the form itself to validate.
+    if conn.host.trim().is_empty() {
+        return Ok(json!({
+            "success": true,
+            "message": "工作区可用：OPC UA 主机/端口在工作台内配置（设备 → 连接）。",
+            "endpoint": ""
+        }));
+    }
     let url = endpoint_url(&conn);
     let (session, handle) = open_session(&conn).await?;
     // Probe with a root browse to confirm the session is usable.
@@ -531,12 +627,26 @@ async fn handle_connect(params: &Value, sessions: &Sessions) -> Result<Value, St
             prev._loop_handle.abort();
         }
     }
+    // Opening the workspace must not fail just because the address is not known
+    // yet: selecting a device in the workbench is what creates the session, and
+    // this call happens before the page has even loaded.
+    if conn.host.trim().is_empty() {
+        return Ok(json!({
+            "success": true,
+            "connected": false,
+            "id": conn.id,
+            "endpoint": "",
+            "message": "工作区已打开：在工作台「设备」里填写主机/端口并连接。"
+        }));
+    }
     let (session, handle) = open_session(&conn).await?;
+    let identity = connection_identity(&conn);
     sessions.lock().unwrap().insert(
         conn.id.clone(),
         ConnSession {
             session,
             _loop_handle: handle,
+            identity,
         },
     );
     Ok(json!({ "success": true, "connected": true, "id": conn.id, "endpoint": url }))
@@ -584,6 +694,10 @@ async fn handle_browse(params: &Value, sessions: &Sessions) -> Result<Value, Str
         result_mask: 0xFFFFFFFF,
     };
 
+    // Optional cap: the MCP tool uses it so a model never receives an entire
+    // address-space subtree. The UI omits it and keeps the historical behaviour.
+    let limit = params.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+    let mut truncated = false;
     let mut refs: Vec<ReferenceDescription> = Vec::new();
     let mut cont: Vec<ByteString> = Vec::new();
     {
@@ -593,14 +707,25 @@ async fn handle_browse(params: &Value, sessions: &Sessions) -> Result<Value, Str
             .map_err(|e| format!("Browse failed: {}", e))?;
         for r in &results {
             if let Some(list) = &r.references {
-                refs.extend(list.iter().cloned());
+                for item in list {
+                    if let Some(max) = limit {
+                        if refs.len() >= max {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    refs.push(item.clone());
+                }
+            }
+            if truncated {
+                break;
             }
             if !r.continuation_point.is_null() {
                 cont.push(r.continuation_point.clone());
             }
         }
     }
-    while !cont.is_empty() {
+    while !cont.is_empty() && !truncated {
         let next = session
             .browse_next(false, &cont)
             .await
@@ -608,7 +733,18 @@ async fn handle_browse(params: &Value, sessions: &Sessions) -> Result<Value, Str
         cont = Vec::new();
         for r in &next {
             if let Some(list) = &r.references {
-                refs.extend(list.iter().cloned());
+                for item in list {
+                    if let Some(max) = limit {
+                        if refs.len() >= max {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    refs.push(item.clone());
+                }
+            }
+            if truncated {
+                break;
             }
             if !r.continuation_point.is_null() {
                 cont.push(r.continuation_point.clone());
@@ -630,7 +766,11 @@ async fn handle_browse(params: &Value, sessions: &Sessions) -> Result<Value, Str
         })
         .collect();
 
-    Ok(json!({ "nodeId": node_id_str, "children": children }))
+    let mut result = json!({ "nodeId": node_id_str, "children": children });
+    if limit.is_some() {
+        result["truncated"] = json!(truncated);
+    }
+    Ok(result)
 }
 
 async fn handle_read(params: &Value, sessions: &Sessions) -> Result<Value, String> {
@@ -840,7 +980,12 @@ async fn handle_write(params: &Value, sessions: &Sessions) -> Result<Value, Stri
 // JSON-RPC dispatch loop
 // ---------------------------------------------------------------------------
 
-async fn dispatch(method: &str, params: &Value, sessions: &Sessions) -> Result<Value, String> {
+async fn dispatch(
+    method: &str,
+    params: &Value,
+    sessions: &Sessions,
+    devices: &devices::Devices,
+) -> Result<Value, String> {
     match method {
         "plugin/initialize" => handle_initialize(params),
         "connection/test" => handle_test(params, sessions).await,
@@ -851,11 +996,144 @@ async fn dispatch(method: &str, params: &Value, sessions: &Sessions) -> Result<V
         "opcua/read" => handle_read(params, sessions).await,
         "opcua/readMany" => handle_read_many(params, sessions).await,
         "opcua/write" => handle_write(params, sessions).await,
+        // MCP-shaped bridge shared by the built-in AI agent and external MCP clients.
+        // Both return a normal JSON-RPC result; tool errors live in `isError`.
+        "mcp/tools" => Ok(mcp::tools()),
+        "mcp/call" => Ok(mcp::call(params, sessions, devices).await),
+        // Direct device-management methods for the workbench UI (same registry MCP uses).
+        "device/list" => {
+            let mut out = {
+                let guard = devices.lock().unwrap();
+                guard.list()
+            };
+            // `active` tells the page which device its DBX connection currently uses.
+            let conn_id = params.get("connectionId").and_then(Value::as_str).unwrap_or("");
+            let bound = if conn_id.is_empty() { None } else { bound_device(conn_id) };
+            if let Some(list) = out["devices"].as_array_mut() {
+                let sess = sessions.lock().unwrap();
+                for d in list.iter_mut() {
+                    let key = format!("device:{}", d["id"].as_str().unwrap_or(""));
+                    let live = sess.contains_key(&key);
+                    d["connected"] = json!(live);
+                    d["active"] = json!(bound.as_deref() == Some(key.as_str()) && live);
+                }
+            }
+            out["active"] = json!(bound
+                .as_deref()
+                .and_then(|k| k.strip_prefix("device:"))
+                .unwrap_or(""));
+            Ok(out)
+        }
+        "device/add" => {
+            let mut guard = devices.lock().unwrap();
+            guard.add(params)
+        }
+        "device/configure" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing id".to_string())?
+                .to_string();
+            let out = {
+                let mut guard = devices.lock().unwrap();
+                guard.configure(params)?
+            };
+            let key = format!("device:{}", id);
+            if let Some(old) = sessions.lock().unwrap().remove(&key) {
+                old._loop_handle.abort();
+            }
+            Ok(out)
+        }
+        "device/remove" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing id".to_string())?
+                .to_string();
+            let out = {
+                let mut guard = devices.lock().unwrap();
+                guard.remove(params)?
+            };
+            let key = format!("device:{}", id);
+            if let Some(old) = sessions.lock().unwrap().remove(&key) {
+                old._loop_handle.abort();
+            }
+            unbind_session_everywhere(&key);
+            Ok(out)
+        }
+        // Open (or reopen) one device session for the page. The DBX connection id
+        // comes from the workbench context and is what later `opcua/*` calls use.
+        "device/connect" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "Missing id".to_string())?
+                .to_string();
+            let conn_id = params
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let device_params = {
+                let guard = devices.lock().unwrap();
+                guard.connection_params(&id)?
+            };
+            let key = format!("device:{}", id);
+            // Bind first: a slow handshake must not leave the page pointed at the
+            // previous device while the tree reloads.
+            if !conn_id.is_empty() {
+                bind_active(&conn_id, &key);
+            }
+            let endpoint = {
+                let guard = devices.lock().unwrap();
+                guard.endpoint(&id)?
+            };
+            match handle_connect(&device_params, sessions).await {
+                Ok(_) => Ok(json!({
+                    "success": true,
+                    "connected": true,
+                    "id": id,
+                    "connectionId": conn_id,
+                    "endpoint": endpoint
+                })),
+                Err(e) => {
+                    // A failed connect must not keep a dead binding around.
+                    if !conn_id.is_empty() {
+                        unbind_active(&conn_id, &key);
+                    }
+                    Ok(json!({
+                        "success": false,
+                        "connected": false,
+                        "id": id,
+                        "endpoint": endpoint,
+                        "message": e
+                    }))
+                }
+            }
+        }
+        "device/disconnect" => {
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "Missing id".to_string())?
+                .to_string();
+            let key = format!("device:{}", id);
+            match params.get("connectionId").and_then(Value::as_str) {
+                Some(conn_id) if !conn_id.is_empty() => unbind_active(conn_id, &key),
+                _ => unbind_session_everywhere(&key),
+            }
+            let removed = sessions.lock().unwrap().remove(&key).is_some();
+            Ok(json!({ "success": true, "id": id, "disconnected": removed }))
+        }
         _ => Err(format!("Method not found: {}", method)),
     }
 }
 
-async fn handle_line(line: String, sessions: Sessions) {
+async fn handle_line(line: String, sessions: Sessions, devices: devices::Devices) {
     let request: Value = match serde_json::from_str(&line) {
         Ok(v) => v,
         Err(e) => {
@@ -877,7 +1155,7 @@ async fn handle_line(line: String, sessions: Sessions) {
     };
     let params = request.get("params").cloned().unwrap_or(Value::Null);
 
-    let result = dispatch(&method, &params, &sessions).await;
+    let result = dispatch(&method, &params, &sessions, &devices).await;
     match result {
         Ok(r) => write_response(&json!({
             "jsonrpc": "2.0",
@@ -926,6 +1204,7 @@ async fn main() {
         PLUGIN_ID, PLUGIN_VERSION
     );
     let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+    let devices: devices::Devices = Arc::new(Mutex::new(DeviceRegistry::new()));
 
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
@@ -940,9 +1219,10 @@ async fn main() {
                     continue;
                 }
                 let sessions = sessions.clone();
+                let devices = devices.clone();
                 let owned = trimmed.to_string();
                 tokio::spawn(async move {
-                    handle_line(owned, sessions).await;
+                    handle_line(owned, sessions, devices).await;
                 });
             }
             Err(e) => {
@@ -952,4 +1232,45 @@ async fn main() {
         }
     }
     eprintln!("[dbx-opcua-sidecar] stdin closed, shutting down");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A saved connection is only a named workspace, so every `opcua/*` call has
+    /// to be redirected to the device the page selected. Regression guard for
+    /// "Not connected to connection '<id>'" right after a successful connect.
+    #[test]
+    fn connection_id_resolves_to_the_bound_device() {
+        bind_active("ws-alias-test", "device:plc-alias");
+        assert_eq!(resolve_session_key("ws-alias-test"), "device:plc-alias");
+        // Unrelated ids keep their own key.
+        assert_eq!(resolve_session_key("ws-other"), "ws-other");
+        // Unbinding only applies to the session it pointed at.
+        unbind_active("ws-alias-test", "device:something-else");
+        assert_eq!(resolve_session_key("ws-alias-test"), "device:plc-alias");
+        unbind_active("ws-alias-test", "device:plc-alias");
+        assert_eq!(resolve_session_key("ws-alias-test"), "ws-alias-test");
+    }
+
+    /// Removing or reconfiguring a device must not leave a dangling binding that
+    /// points at a session nobody owns.
+    #[test]
+    fn unbind_session_everywhere_clears_all_connections() {
+        bind_active("ws-a", "device:plc-x");
+        bind_active("ws-b", "device:plc-x");
+        unbind_session_everywhere("device:plc-x");
+        assert_eq!(resolve_session_key("ws-a"), "ws-a");
+        assert_eq!(resolve_session_key("ws-b"), "ws-b");
+    }
+
+    /// A workspace connection carries no endpoint, so `connection/connect` must
+    /// not try to dial `opc.tcp://:4840` and fail the page load.
+    #[test]
+    fn workspace_connection_has_no_endpoint() {
+        let conn = connection_from(&json!({ "connection": { "id": "ws-empty", "host": "", "port": 0 } }))
+            .expect("workspace connection should parse");
+        assert!(conn.host.trim().is_empty());
+    }
 }

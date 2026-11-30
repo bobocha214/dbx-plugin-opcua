@@ -36,16 +36,18 @@ maintainers.
 
 - **Connection provider** — connection name, host, port (default 4840), user name, password (bound to the host secret store; anonymous when empty), and the trust toggle described above. Capabilities: `test`, `connect`, `disconnect`.
 - **Workbench ("OPC UA browser")** — three-column layout with draggable dividers: address space tree (`Objects` / `Views` / `Types`), attribute/details panel, and a watch board where `Variable` nodes are dropped. The board polls the watched points; a value can be edited in place. Writes resolve the node's `DataType` attribute server-side, surface the OPC UA status code on failure, and read the value back.
-- Sidecar methods: `plugin/initialize`, `connection/test`, `connection/connect`, `connection/disconnect`, `opcua/root`, `opcua/browse`, `opcua/read`, `opcua/readMany`, `opcua/write`.
+- Sidecar methods: `plugin/initialize`, `connection/test`, `connection/connect`, `connection/disconnect`, `opcua/root`, `opcua/browse`, `opcua/read`, `opcua/readMany`, `opcua/write`, `mcp/tools`, `mcp/call`, `device/list`, `device/add`, `device/configure`, `device/remove`.
+- **MCP / AI** — `mcp` contribution exposes 12 tools to the built-in Agent and external `dbx` MCP server: four read-only (`roots`, `browse`, `read`, `read_many`), two write (`write`, `write_many`), and six device-management tools (`add_device`, `configure_device`, `list_devices`, `remove_device`, `connect_device`, `disconnect_device`). Writes are two-phase: preview returns the current value plus a one-shot 5-minute `preview_token`; execution requires identical arguments plus that token. `write_many` writes up to 100 scalars with per-point results. MCP `browse` is capped at 200 entries. Read/write tools support two connection modes: host-bound `lifecycle` (no `device_id`) or a plugin-managed device (`device_id`). Device configs (IP/port/obfuscated credentials) live in `%APPDATA%/dbx-opcua/devices.json`; passwords are never echoed in tool output. Workbench AI entry is gated on `capabilities.ai`.
 - Not implemented: method calls (`Call`), subscriptions / monitored items, historical reads, `Sign` / `SignAndEncrypt`.
 - Icons: `assets/plugin.svg` is the official OPC UA wordmark SVG (512×512 canvas, the mark itself embedded as one base64 PNG — no external references, no `<script>`, no remote fonts); all three manifest icon slots (plugin, connection provider, workbench) point at it. `ui/icon.svg` is the same file with its `viewBox` cropped to the mark (`24 204 464 104`) so the workbench title bar can show it as a 96×22 lockup instead of a tiny square.
 
 ## Permissions, data access, and network access
 
-Manifest permissions: `host.workbench`, `host.connections:read`.
+Manifest permissions: `host.workbench`, `host.connections:read`, `host.ai`.
 
 - `host.workbench` — renders the plugin UI inside the host workbench sandbox.
 - `host.connections:read` — reads the sanitized connection list so the UI can pass a `connectionId` to the sidecar.
+- `host.ai` — opens Ask / Agent conversations and registers workbench recommendation questions. AI access is opt-in on the host side; the UI hides all AI entries when `capabilities.ai` is absent.
 - **Not requested:** `host.storage`, `host.binary`, filesystem or clipboard permissions.
 - **Network** — one outbound `opc.tcp://host:port` to the endpoint the user typed (default 4840). Nothing else: no telemetry, no discovery service, no third-party API. The sidecar listens on no port and accepts no inbound connections.
 - **Filesystem** — no user files read or written.
@@ -57,7 +59,7 @@ Rust sidecar (`bin/<target>/dbx-plugin-opcua`), one binary per platform, built f
 - Transport: `stdio-jsonl` JSON-RPC 2.0 over stdin/stdout; logs go to stderr, written line-atomically.
 - Subprocesses: none. Privileges: the current OS user's.
 - Dependencies: `async-opcua-client` / `async-opcua-types` 0.19.0, `serde`, `serde_json`, `tokio` — pure Rust, no OpenSSL and no C toolchain.
-- Sessions are opened only on `connection/connect` and closed on disconnect or when the sidecar exits.
+- Sessions are opened on `connection/connect` (and lazily from a host `lifecycle` payload or a plugin-managed device for MCP calls) and closed on disconnect or when the sidecar exits. MCP reuses a session only while a connection-identity fingerprint still matches; reconfiguring a device drops its session. Plugin-managed device credentials are obfuscated at rest (XOR + hex, not strong encryption) and never appear in tool output or logs.
 
 ## Build provenance
 

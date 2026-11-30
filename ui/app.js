@@ -43,6 +43,11 @@
   var state = {
     connectionId: "",
     connections: [], // all connections reported by the host
+    devices: [],     // plugin-managed OPC UA devices (endpoint lives here, not in DBX)
+    deviceId: "",    // device currently loaded in the form
+    deviceActive: "", // device the current DBX connection is bound to, per the sidecar
+    connectingId: "", // device whose handshake is in flight (list shows 连接中…)
+    deviceEpoch: 0,   // bumped on every successful switch; stale reads are dropped
     nodes: {},       // nodeId -> { data, expanded, loaded, li, childUl }
     watch: [],       // [{ nodeId, displayName, browseName, dataType, value, status, sourceTimestamp }]
     watchEls: {},    // nodeId -> { row, v, dt }
@@ -65,7 +70,6 @@
   var layoutEl = $("layout");
   var treePane = $("treePane");
   var detailPane = $("detailPane");
-  var connPanel = $("connPanel");
 
   function setStatus(text, cls) {
     var el = $("status");
@@ -80,18 +84,6 @@
     if (!el) return;
     el.textContent = text || "未选择连接";
     el.title = title || text || "未选择连接";
-  }
-
-  function openConnPanel(open) {
-    if (!connPanel) return;
-    var on = open === undefined ? connPanel.classList.contains("hidden") : !!open;
-    connPanel.classList.toggle("hidden", !on);
-    var btn = $("connToggle");
-    if (btn) btn.setAttribute("aria-expanded", on ? "true" : "false");
-    if (on) {
-      var sel = $("connSelect");
-      if (sel) sel.focus();
-    }
   }
 
   function shortId(id) {
@@ -165,38 +157,6 @@
     }
   }
 
-  function renderConnections(conns) {
-    var sel = $("connSelect");
-    sel.innerHTML = "";
-
-    var opcua = conns.filter(connMatches);
-    var shown = opcua.length ? opcua : conns;
-
-    if (!shown.length) {
-      var o0 = document.createElement("option");
-      o0.value = "";
-      o0.textContent = "（宿主未暴露连接列表，请手动填写 ID）";
-      sel.appendChild(o0);
-      return;
-    }
-
-    if (!opcua.length) {
-      var warn = document.createElement("option");
-      warn.value = "";
-      warn.textContent = "（未发现 OPC UA 连接，以下为其他插件的连接）";
-      sel.appendChild(warn);
-    }
-
-    shown.forEach(function (c) {
-      var o = document.createElement("option");
-      o.value = c.id;
-      var tag = c.connected || c.isConnected ? " · 已连接" : "";
-      var prefix = connMatches(c) ? "" : "⚠ 非 OPC UA · ";
-      o.textContent = prefix + (c.name || c.label || c.id) + tag;
-      sel.appendChild(o);
-    });
-  }
-
   async function useConnection(id) {
     if (!id) { toast("请提供连接 ID", true); return; }
     var known = null;
@@ -211,6 +171,9 @@
     state.nodes = {};
     state.lasts = {};
     state.selected = "";
+    state.devices = [];
+    state.deviceId = "";
+    state.deviceActive = "";
     tree.innerHTML = "";
     detail.innerHTML = '<p class="hint">在左侧树或中间点位区选择一个点位查看详情。</p>';
 
@@ -219,10 +182,26 @@
 
     var label = known ? (known.name || known.label || id) : id;
     setConnLabel(label + " · " + shortId(id), id);
-    var live = known && (known.connected || known.isConnected);
-    setStatus(live ? "已连接" : "已选择", "ok");
-    openConnPanel(false);
-    await loadRoots();
+    setStatus("已选择", "ok");
+
+    // The connection itself carries no endpoint any more: resolve the device the
+    // page should use, then browse. With a single saved device, reconnect it so a
+    // reload lands where the user left off.
+    await refreshDevices();
+    var hostLive = !!(known && (known.connected || known.isConnected));
+    if (!state.deviceActive && state.devices.length === 1 && state.devices[0].host) {
+      await connectDevice(state.devices[0].id);
+    } else if (state.deviceActive) {
+      hideTreeHint();
+      await loadRoots();
+    } else if (!state.devices.length && hostLive) {
+      // Connections saved by an older version still carry their own endpoint, so
+      // keep browsing them instead of telling the user to configure a device.
+      hideTreeHint();
+      await loadRoots();
+    } else {
+      showTreeHint();
+    }
     if (state.polling) startPolling();
   }
 
@@ -365,6 +344,24 @@
     node.childUl.style.display = "block";
     tw.textContent = "▾";
     node.expanded = true;
+  }
+
+  /// Read the watch board once, without starting or advertising the poller.
+  /// Used right after a device switch so the board shows the new device's values
+  /// instead of waiting for the next poll tick (or for the user to press 读取).
+  async function readWatchOnce() {
+    if (!state.connectionId || !state.watch.length) return;
+    var epoch = state.deviceEpoch;
+    try {
+      var nodeIds = state.watch.map(function (i) { return i.nodeId; });
+      var res = unwrap(
+        await invoke("opcua/readMany", { id: state.connectionId, nodeIds: nodeIds }, 15000)
+      );
+      if (epoch !== state.deviceEpoch) return;
+      applyValues((res && res.values) || []);
+    } catch (e) {
+      // Best effort: the board stays empty and the user can retry manually.
+    }
   }
 
   // ----------------------------------------------------------------------
@@ -1243,11 +1240,15 @@
     if (!state.polling || !state.connectionId || !state.watch.length) return;
     if (state.tickBusy) return; // skip if the previous round is still in flight
     state.tickBusy = true;
+    var epoch = state.deviceEpoch;
     try {
       var nodeIds = state.watch.map(function (i) { return i.nodeId; });
       var res = unwrap(
         await invoke("opcua/readMany", { id: state.connectionId, nodeIds: nodeIds }, 15000)
       );
+      // Device switched while this read was in flight: its values belong to the
+      // previous device, so drop them instead of repainting the board.
+      if (epoch !== state.deviceEpoch) return;
       applyValues((res && res.values) || []);
       setStatus("观察中 · " + state.watch.length + " 点", "ok");
     } catch (e) {
@@ -1293,6 +1294,309 @@
   }
 
   // ----------------------------------------------------------------------
+  // Devices — the endpoint is configured here, not in the create form.
+  //
+  // A saved OPC UA connection is only a named workspace. The page picks a device
+  // from the sidecar's registry and `device/connect` binds it to the current DBX
+  // connection id, which is what every `opcua/*` call still carries.
+  // ----------------------------------------------------------------------
+  var devPanel = $("devPanel");
+
+  function openDevPanel(open) {
+    if (!devPanel) return;
+    var on = open === undefined ? devPanel.classList.contains("hidden") : !!open;
+    devPanel.classList.toggle("hidden", !on);
+    var btn = $("devBtn");
+    if (btn) btn.setAttribute("aria-expanded", on ? "true" : "false");
+    if (!on) return;
+    refreshDevices().then(function () {
+      // Opening the panel with an empty form is the common first-run case: pick
+      // the only device, or the one this workspace is already bound to.
+      if ($("devHost").value.trim()) return;
+      var target = deviceById(state.deviceActive) || (state.devices.length === 1 ? state.devices[0] : null);
+      if (target) fillDeviceForm(target);
+      else fillDeviceForm(null);
+    });
+    $("devHost").focus();
+  }
+
+  function deviceById(id) {
+    if (!id) return null;
+    for (var i = 0; i < state.devices.length; i++) {
+      if (state.devices[i].id === id) return state.devices[i];
+    }
+    return null;
+  }
+
+  function newDeviceId() {
+    return "dev-" + Date.now().toString(36);
+  }
+
+  function renderDevices() {
+    var ul = $("devList");
+    if (!ul) return;
+    ul.innerHTML = "";
+    if (!state.devices.length) {
+      var empty = document.createElement("li");
+      empty.className = "dev-empty";
+      empty.textContent = "还没有设备：填好右侧表单后点「保存并连接」。";
+      ul.appendChild(empty);
+      return;
+    }
+    state.devices.forEach(function (d) {
+      var busy = state.connectingId === d.id;
+      var li = document.createElement("li");
+      li.className = "dev-item" + (d.id === state.deviceId ? " selected" : "") +
+        (busy ? " busy" : "");
+      li.title = (d.name || d.id) + " · " + (d.host || "?") + ":" + d.port +
+        "\n点击即切换并连接";
+      // Keyboard reachable: the list is the primary way to switch devices now.
+      li.setAttribute("role", "button");
+      li.tabIndex = 0;
+
+      var name = document.createElement("span");
+      name.className = "dev-item-name";
+      name.textContent = d.name || d.id;
+
+      var addr = document.createElement("span");
+      addr.className = "dev-item-addr";
+      addr.textContent = (d.host || "(未填主机)") + ":" + d.port;
+
+      var st = document.createElement("span");
+      var live = !!(d.active || d.connected);
+      st.className = "dev-item-state " + (busy ? "busy" : (live ? "on" : "off"));
+      st.textContent = busy
+        ? "◌ 连接中…"
+        : (d.active ? "● 已连接（当前）" : (live ? "● 已连接" : "○ 未连接 · 点击切换"));
+
+      li.appendChild(name);
+      li.appendChild(addr);
+      li.appendChild(st);
+      li.addEventListener("click", function () { selectDevice(d); });
+      li.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter" || ev.key === " ") { ev.preventDefault(); selectDevice(d); }
+      });
+      ul.appendChild(li);
+    });
+  }
+
+  /// True when the form holds edits the user has not saved yet. Empty password
+  /// means "keep the stored one", so only a typed password counts as an edit.
+  function isFormDirtyFor(dev) {
+    if (!dev) return false;
+    if ($("devName").value.trim() !== (dev.name || "")) return true;
+    if ($("devHost").value.trim() !== (dev.host || "")) return true;
+    if ((parseInt($("devPort").value, 10) || 4840) !== (dev.port || 4840)) return true;
+    if ($("devUser").value.trim() !== (dev.username || "")) return true;
+    if ($("devPass").value) return true;
+    return $("devTrust").checked !== !!(dev.trustInsecure);
+  }
+
+  /// Clicking a device in the list switches to it directly — no need to press
+  /// 保存并连接, which now only persists edits.
+  async function selectDevice(dev) {
+    if (!dev) return;
+    if (state.connectingId) {
+      var ongoing = deviceById(state.connectingId);
+      toast("正在连接 " + (ongoing ? (ongoing.name || ongoing.id) : "设备") + "，请稍候", true);
+      return;
+    }
+    // Unsaved edits belong to the device currently in the form.
+    var current = deviceById(state.deviceId);
+    if (current && current.id !== dev.id && isFormDirtyFor(current)) {
+      if (!confirm("「" + (current.name || current.id) + "」的修改还没保存，切换设备会丢弃这些修改。继续？")) return;
+    }
+    fillDeviceForm(dev);
+    var label = dev.name || dev.id;
+    if (!dev.host) {
+      toast("「" + label + "」还没填主机：补全后点「保存并连接」", true);
+      $("devHost").focus();
+      return;
+    }
+    if (dev.id === state.deviceActive) {
+      setStatus("已连接", "ok");
+      toast("已切换到 " + label);
+      return;
+    }
+    var ok = await connectDevice(dev.id);
+    // Re-sync the form from the registry so the saved-password hint and the
+    // selected marker match what the sidecar now reports.
+    if (ok) fillDeviceForm(deviceById(dev.id));
+  }
+
+  function fillDeviceForm(dev) {
+    state.deviceId = dev ? dev.id : "";
+    $("devName").value = dev ? (dev.name || "") : "";
+    $("devHost").value = dev ? (dev.host || "") : "";
+    $("devPort").value = dev ? (dev.port || 4840) : 4840;
+    $("devUser").value = dev ? (dev.username || "") : "";
+    $("devPass").value = "";
+    $("devTrust").checked = !!(dev && dev.trustInsecure);
+    $("devDelete").disabled = !dev;
+    $("devDisconnect").disabled = !dev;
+    $("devHint").textContent = !dev
+      ? "凭据只保存在本机（混淆存储，非强加密）。"
+      : (dev.hasPassword ? "已保存密码；留空则不修改。" : "尚未保存密码；留空表示无密码。");
+    renderDevices();
+  }
+
+  function readDeviceForm() {
+    var host = $("devHost").value.trim();
+    if (!host) { toast("请填写 OPC UA 主机（IP 或域名）", true); $("devHost").focus(); return null; }
+    var port = parseInt($("devPort").value, 10);
+    if (!port || port < 1 || port > 65535) port = 4840;
+    return {
+      id: state.deviceId || newDeviceId(),
+      name: $("devName").value.trim() || host,
+      host: host,
+      port: port,
+      username: $("devUser").value.trim(),
+      password: $("devPass").value,
+      trust_insecure: $("devTrust").checked,
+    };
+  }
+
+  async function refreshDevices() {
+    if (!state.connectionId) { state.devices = []; state.deviceActive = ""; renderDevices(); return state.devices; }
+    try {
+      var res = unwrap(await invoke("device/list", { connectionId: state.connectionId })) || {};
+      state.devices = Array.isArray(res.devices) ? res.devices : [];
+      state.deviceActive = res.active || "";
+      if (!state.deviceId && state.deviceActive) state.deviceId = state.deviceActive;
+    } catch (e) {
+      state.devices = [];
+      state.deviceActive = "";
+    }
+    renderDevices();
+    return state.devices;
+  }
+
+  function showTreeHint() {
+    var el = $("treeHint");
+    if (!el) return;
+    if (state.deviceActive) { hideTreeHint(); return; }
+    el.innerHTML = state.devices.length
+      ? "已保存 <b>" + state.devices.length + "</b> 台设备，但尚未连接。<br>点右上角 <b>「设备」</b>，<b>点一下设备名</b>即可切换并连接。"
+      : "尚未配置 OPC UA 端点。<br>点右上角 <b>「设备」</b>，填写主机与端口后点「保存并连接」。";
+    el.classList.remove("hidden");
+  }
+
+  function hideTreeHint() {
+    var el = $("treeHint");
+    if (el) el.classList.add("hidden");
+  }
+
+  async function connectDevice(id) {
+    if (!id) return false;
+    if (!state.connectionId) {
+      toast("当前没有打开的 OPC UA 工作区：请从 DBX 连接列表打开一个", true);
+      return false;
+    }
+    state.connectingId = id;
+    renderDevices();
+    setStatus("连接中…", "ok");
+    try {
+      var res = unwrap(
+        await invoke("device/connect", { id: id, connectionId: state.connectionId }, 90000)
+      ) || {};
+      await refreshDevices();
+      if (res.connected) {
+        setStatus("已连接", "ok");
+        hideTreeHint();
+        await loadRoots();
+        // The board still holds values read from the previous device; showing
+        // them under a new device would be a lie. Bump the epoch so a read that
+        // is still in flight for the old device cannot paint over the new one,
+        // then let the poller (if running) refill immediately.
+        state.deviceEpoch++;
+        state.lasts = {};
+        state.selected = "";
+        state.editingNodeId = "";
+        detail.innerHTML = '<p class="hint">已切换设备。在左侧树或中间点位区选择一个点位查看详情。</p>';
+        renderWatch();
+        if (state.polling) tick(); else readWatchOnce();
+        toast("已连接 " + (res.endpoint || id));
+        return true;
+      }
+      setStatus("未连接", "err");
+      showTreeHint();
+      toast("连接失败：" + (res.message || "服务器无响应"), true);
+      return false;
+    } catch (e) {
+      setStatus("连接失败", "err");
+      showTreeHint();
+      toast("连接失败：" + msg(e), true);
+      return false;
+    } finally {
+      state.connectingId = "";
+      renderDevices();
+    }
+  }
+
+  async function saveAndConnect() {
+    var form = readDeviceForm();
+    if (!form) return;
+    var exists = !!deviceById(form.id);
+    var payload = {
+      id: form.id,
+      name: form.name,
+      host: form.host,
+      port: form.port,
+      username: form.username,
+      trust_insecure: form.trust_insecure,
+    };
+    // An empty password box means "keep the stored password"; sending "" would
+    // deliberately clear it.
+    if (form.password) payload.password = form.password;
+    try {
+      await invoke(exists ? "device/configure" : "device/add", payload);
+    } catch (e) {
+      toast("保存失败：" + msg(e), true);
+      return;
+    }
+    state.deviceId = form.id;
+    $("devPass").value = "";
+    await refreshDevices();
+    await connectDevice(form.id);
+    fillDeviceForm(deviceById(form.id));
+  }
+
+  async function disconnectDevice() {
+    if (!state.deviceId) return;
+    try {
+      await invoke("device/disconnect", { id: state.deviceId, connectionId: state.connectionId });
+      state.deviceActive = "";
+      tree.innerHTML = "";
+      setStatus("未连接");
+      await refreshDevices();
+      showTreeHint();
+      toast("已断开");
+    } catch (e) {
+      toast("断开失败：" + msg(e), true);
+    }
+  }
+
+  async function deleteDevice() {
+    if (!state.deviceId) return;
+    var dev = deviceById(state.deviceId);
+    var label = dev ? (dev.name || dev.id) : state.deviceId;
+    if (!confirm("删除设备「" + label + "」？只删除本机保存的配置，不影响服务器。")) return;
+    try {
+      await invoke("device/remove", { id: state.deviceId });
+      state.deviceId = "";
+      state.deviceActive = "";
+      tree.innerHTML = "";
+      setStatus("未连接");
+      await refreshDevices();
+      fillDeviceForm(state.devices.length === 1 ? state.devices[0] : null);
+      showTreeHint();
+      toast("设备已删除");
+    } catch (e) {
+      toast("删除失败：" + msg(e), true);
+    }
+  }
+
+  // ----------------------------------------------------------------------
   // Bootstrap — start only after `dbxPlugin.ready` resolves.
   // ----------------------------------------------------------------------
   async function boot() {
@@ -1305,27 +1609,27 @@
     bindLayout(); // column widths; dragging points needs no board listener —
                   // the pointer drag hit-tests the pane rectangles itself.
 
-    $("useBtn").addEventListener("click", function () {
-      useConnection($("connId").value.trim() || $("connSelect").value);
+    // Device panel: host/port/credentials are edited here instead of in the
+    // connection form, so opening it is the normal first step.
+    $("devBtn").addEventListener("click", function (ev) {
+      ev.stopPropagation();
+      openDevPanel();
     });
-    $("connSelect").addEventListener("change", function () {
-      if ($("connSelect").value) useConnection($("connSelect").value);
+    $("devNew").addEventListener("click", function () { fillDeviceForm(null); $("devHost").focus(); });
+    $("devSave").addEventListener("click", saveAndConnect);
+    $("devDisconnect").addEventListener("click", disconnectDevice);
+    $("devDelete").addEventListener("click", deleteDevice);
+    $("devForm").addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") { ev.preventDefault(); saveAndConnect(); }
     });
 
-    // The switcher is collapsed by default: the host already opened this
-    // workbench for one connection, so picking one by hand is the exception.
-    $("connToggle").addEventListener("click", function (ev) {
-      ev.stopPropagation();
-      openConnPanel();
-    });
-    $("connClose").addEventListener("click", function () { openConnPanel(false); });
     document.addEventListener("click", function (ev) {
-      if (!connPanel || connPanel.classList.contains("hidden")) return;
-      if (connPanel.contains(ev.target) || ev.target === $("connToggle")) return;
-      openConnPanel(false);
+      if (!devPanel || devPanel.classList.contains("hidden")) return;
+      if (devPanel.contains(ev.target) || ev.target === $("devBtn")) return;
+      openDevPanel(false);
     });
     document.addEventListener("keydown", function (ev) {
-      if (ev.key === "Escape") openConnPanel(false);
+      if (ev.key === "Escape") openDevPanel(false);
     });
     $("pollBtn").addEventListener("click", function () {
       if (state.polling) stopPolling(); else startPolling();
@@ -1344,7 +1648,6 @@
 
     var conns = await loadConnections();
     state.connections = conns;
-    renderConnections(conns);
 
     // Prefer the workbench context's connectionId — the host opens this workbench
     // for a specific connection, so it is authoritative.
@@ -1353,25 +1656,21 @@
     var opcua = conns.filter(connMatches);
 
     if (ctxId) {
-      $("connId").value = ctxId;
       await useConnection(ctxId);
     } else if (opcua.length) {
       await useConnection(opcua[0].id);
     } else {
       // Never fall back to an unrelated connection (that is how a Modbus device
       // used to show up here).
-      setConnLabel("未选择连接", "");
+      setConnLabel("未选择工作区", "");
       setStatus("未发现 OPC UA 连接", "err");
-      toast("未发现 OPC UA 连接：点右上角「切换」选择或手动填写连接 ID", true);
+      toast("未发现 OPC UA 连接：先新建一个 OPC UA 连接（只需填名称），端点在工作台里配置", true);
     }
 
     if (typeof window.dbxPlugin.onContext === "function") {
       window.dbxPlugin.onContext(function (next) {
         var id = next && next.connectionId;
-        if (id && id !== state.connectionId) {
-          $("connId").value = id;
-          useConnection(id);
-        }
+        if (id && id !== state.connectionId) useConnection(id);
       });
     }
   }

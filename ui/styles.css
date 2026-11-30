@@ -56,7 +56,7 @@ body {
   height: 22px;
 }
 
-/* Right-hand status strip: current connection + state + a collapsed switcher. */
+/* Right-hand status strip: current workspace, connection state, device button. */
 .conn-bar {
   margin-left: auto;
   display: flex;
@@ -74,65 +74,142 @@ body {
   color: var(--text);
 }
 
-.conn-toggle {
+/* ---------------------------------------------------------------------------
+   Device panel — the endpoint is configured here, not in the connection form.
+   A saved connection is only a named workspace, so host/port/credentials are
+   edited inside the workbench and stored in the plugin's own device registry.
+   --------------------------------------------------------------------------- */
+.dev-btn {
   flex: none;
   height: 24px;
   padding: 0 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--accent);
   border-radius: 6px;
-  background: #fff;
-  color: var(--muted);
+  background: var(--accent-soft);
+  color: var(--accent);
   font-size: 12px;
+  font-weight: 600;
   cursor: pointer;
 }
-.conn-toggle:hover { border-color: var(--accent); color: var(--accent); }
-.conn-toggle[aria-expanded="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+.dev-btn:hover { filter: brightness(0.97); }
+.dev-btn[aria-expanded="true"] { background: var(--accent); color: #fff; }
 
-.conn-panel {
+.dev-panel {
   position: absolute;
   top: calc(100% + 4px);
   right: 12px;
   z-index: 30;
-  width: 340px;
+  width: 560px;
+  max-width: calc(100vw - 24px);
   padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
   box-shadow: 0 8px 22px rgba(15, 23, 42, 0.14);
 }
-.conn-panel.hidden { display: none; }
+.dev-panel.hidden { display: none; }
 
-.cp-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
-.cp-row > span { flex: none; width: 48px; }
-.cp-row select, .cp-row input {
+.dp-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+.dp-new {
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dp-new:hover { border-color: var(--accent); color: var(--accent); }
+
+.dp-body { display: flex; gap: 12px; align-items: flex-start; }
+
+.dev-list {
+  flex: 0 0 216px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 268px;
+  overflow: auto;
+  border-right: 1px solid var(--border);
+  padding-right: 8px;
+}
+.dev-list .dev-empty { font-size: 11px; line-height: 1.5; color: var(--muted); padding: 4px 2px; }
+.dev-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  margin-bottom: 4px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.dev-item:hover { background: var(--row-hover); }
+.dev-item:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.dev-item.selected { border-color: var(--accent); background: var(--accent-soft); }
+/* Switching a device is a network round-trip: keep the row visibly pending. */
+.dev-item.busy { opacity: 0.75; cursor: progress; }
+.dev-item.busy .dev-item-name::after { content: " · 切换中"; color: var(--accent); font-weight: 400; }
+.dev-item-name { font-size: 12px; font-weight: 600; color: var(--text); }
+.dev-item-addr { font-size: 11px; color: var(--muted); }
+.dev-item-state { font-size: 11px; }
+.dev-item-state.on { color: var(--ok); }
+.dev-item-state.off { color: var(--muted); }
+.dev-item-state.busy { color: var(--accent); }
+
+.dev-form { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.df-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.df-row > span { flex: none; width: 48px; }
+.df-row input {
   flex: 1;
   min-width: 0;
   height: 28px;
   padding: 0 8px;
   border: 1px solid var(--border);
   border-radius: 6px;
-  background: #fff;
+  background: var(--panel);
   color: var(--text);
+  font-size: 12px;
+  outline: none;
 }
+.df-row input:focus { border-color: var(--accent); }
+.df-check { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 
-.cp-actions { display: flex; gap: 6px; }
-.cp-actions button {
+.dp-actions { display: flex; gap: 6px; }
+.dp-actions button {
   height: 28px;
   padding: 0 14px;
   border: none;
   border-radius: 6px;
   background: var(--accent);
   color: #fff;
+  font-size: 12px;
   cursor: pointer;
 }
-.cp-actions button.ghost { background: #fff; color: var(--muted); border: 1px solid var(--border); }
-.cp-actions button:hover { filter: brightness(1.06); }
-.cp-actions button.ghost:hover { filter: none; border-color: var(--accent); color: var(--accent); }
+.dp-actions button.ghost { background: var(--panel); color: var(--muted); border: 1px solid var(--border); }
+.dp-actions button:hover { filter: brightness(1.06); }
+.dp-actions button.ghost:hover { filter: none; border-color: var(--accent); color: var(--accent); }
+.dp-actions button:disabled { opacity: .5; cursor: default; }
+.dp-hint { margin: 0; font-size: 11px; line-height: 1.4; }
 
-.cp-hint { margin: 0; font-size: 11px; line-height: 1.4; }
+/* Shown inside the tree pane while no device is connected. */
+.tree-hint {
+  margin: 12px 14px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+.tree-hint.hidden { display: none; }
+.tree-hint b { color: var(--text); }
 
 .status {
   flex: none;

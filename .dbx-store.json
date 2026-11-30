@@ -1,6 +1,6 @@
 {
   "name": "OPC UA",
-  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values with data type aware decoding. Connects directly to the opc.tcp://host:port you enter (default 4840); server certificates are verified by default.",
+  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. Devices are configured inside the workbench (host, port, credentials and the trust-any-certificate switch), so creating a connection only asks for a workspace name. Server certificates are verified by default. The workbench embeds no AI entry; AI runs in the DBX panel over the same 12 MCP tools (browse, read, confirm-gated scalar/batch write, plugin-managed multi-device registry).",
   "icon": "assets/plugin.svg",
   "tags": [
     "opcua",
@@ -8,7 +8,9 @@
     "plc",
     "industrial",
     "iot",
-    "scada"
+    "scada",
+    "mcp",
+    "ai"
   ],
   "permissions": [
     "host.workbench",
@@ -17,11 +19,11 @@
   "source": "https://github.com/bobocha214/dbx-plugin-opcua",
   "homepage": "https://github.com/bobocha214/dbx-plugin-opcua",
   "license": "MIT",
-  "releaseNotes": "v0.2.2 更新说明：\n- 图标换用官方 OPC UA wordmark SVG（assets/plugin.svg），插件列表与连接表单直接渲染矢量图，任意 DPI 下都清晰；工作台标题栏使用同一 SVG 的紧凑裁剪版（viewBox 收到 wordmark 实际占位），以 96×22 宽幅 lockup 显示，不再挤在方形小框里。\n- 修复点位拖不进点位区：禁用原生 HTML5 拖拽（它在 WebView2 里会先发 pointercancel 取消拖拽，且 drop 常常不送达），改为 pointer 单通道拖拽 + 面板矩形命中判定；没有 PointerEvent 的环境自动退回 mousedown/mousemove/mouseup。\n- 加入点位区的其他方式：树上 Variable 行的「＋」常驻可见，双击行即可加入，详情面板也有「加入点位区」。\n- 顶部栏精简为状态条：只显示当前连接名、短 ID 与连接状态，连接切换折叠进「切换」面板（手动填写连接 ID 仍可用），点外部或 Esc 收起。\n- 写入改为显式触发：点位区卡片内点数值或 ✎ 就地展开整行编辑（类型下拉 + 值输入），只有点「写入」按钮才下发（回车等同按钮，Esc 取消）；失焦不再自动写入，避免轮询或点击抢焦点时误下发。\n- 写入过程可见：按钮变「写入中…」并禁用，成功后自动回读、单元格绿色闪烁；失败保留已填内容、红色闪烁并提示服务器返回的状态码与原因。\n- 详情面板写入表单改为整行布局，值输入框加高到 36px。\n- 后端身份版本号改为读取 Cargo.toml（env!(\"CARGO_PKG_VERSION\")），不再硬编码，避免升级后启动报 “backend identity does not match manifest”。",
+  "releaseNotes": "v0.3.0 更新说明：\n- 设备切换不用再点「保存并连接」：点一下设备列表里的设备名即可立即建会话并刷新地址空间；连接中该行显示「切换中」，切换后清空旧设备的点位值并按新设备一次性回读（并丢弃切走瞬间仍在途的旧读取结果，避免串值）。表单有未保存修改时切换先确认是否丢弃。\n- 连接表单精简为「工作区名称」一个字段：OPC UA 主机/端口/用户名/密码/信任任意证书全部搬到工作台顶部的「设备」面板里配置，侧车把选中设备的会话绑定到当前 DBX 连接 id，浏览/读取/写入照旧。\n- 新增多设备管理：插件自管设备表（多个 IP/端口/凭据），MCP 工具 add_device / configure_device / list_devices / remove_device / connect_device / disconnect_device 可创建、配置、连接与删除设备，读写工具带 device_id 指向任意设备，不依赖 DBX 连接中心。\n- 新增批量写入 write_many（≤100 点，传 confirm: true 单次下发，逐点独立结果）；现有 write 也可通过 device_id 写入自管设备。\n- 读写工具现在支持两种连接模式：宿主 lifecycle（不传 device_id）与自管设备（传 device_id）。设备密码混淆存于 %APPDATA%/dbx-opcua/devices.json，任何输出不回显。\n- 工具总数 12 个，全部只声明 read / write 两级（不含 full），在 MCP 能力页选「读写」上限即可授权全部工具；工具名前缀为 opcua__，外部 MCP 为 dbx_opcua__。\n- 写入工具与 Modbus 插件同款接口：传 confirm: true 单次下发（调用前回读当前值、写入后回读校验）；不传 confirm 只返回当前值预览，也仍可用两阶段 preview_token（5 分钟有效、一次性，连接身份或参数变化即失效）。manifest 中 write 的 access 定为 write。\n- MCP 的 browse 工具最多返回 200 条并标明是否截断，避免整棵地址空间灌入模型上下文；工作台浏览行为不变。\n- 凭据不进入工具参数；复用工作台会话前校验连接身份指纹。\n- 移除工作台内的「AI 分析」按钮与 AI 推荐问题，同时删掉 host.ai 权限：AI 统一走 DBX 全局 AI 面板（Agent 通过 MCP 工具操作同一台设备）。\n- 最低版本 DBX 0.6.60 / Host API ^1.4.0（mcp 贡献点所需；本版不再申请 host.ai）。\n\nv0.2.2 更新说明：\n- 图标换用官方 OPC UA wordmark SVG（assets/plugin.svg），插件列表与连接表单直接渲染矢量图，任意 DPI 下都清晰；工作台标题栏使用同一 SVG 的紧凑裁剪版（viewBox 收到 wordmark 实际占位），以 96×22 宽幅 lockup 显示，不再挤在方形小框里。\n- 修复点位拖不进点位区：禁用原生 HTML5 拖拽（它在 WebView2 里会先发 pointercancel 取消拖拽，且 drop 常常不送达），改为 pointer 单通道拖拽 + 面板矩形命中判定；没有 PointerEvent 的环境自动退回 mousedown/mousemove/mouseup。\n- 加入点位区的其他方式：树上 Variable 行的「＋」常驻可见，双击行即可加入，详情面板也有「加入点位区」。\n- 写入改为显式触发：点位区卡片内点数值或 ✎ 就地展开整行编辑（类型下拉 + 值输入），只有点「写入」按钮才下发（回车等同按钮，Esc 取消）；失焦不再自动写入，避免轮询或点击抢焦点时误下发。\n- 写入过程可见：按钮变「写入中…」并禁用，成功后自动回读、单元格绿色闪烁；失败保留已填内容、红色闪烁并提示服务器返回的状态码与原因。\n- 详情面板写入表单改为整行布局，值输入框加高到 36px。\n- 后端身份版本号改为读取 Cargo.toml（env!(\"CARGO_PKG_VERSION\")），不再硬编码，避免升级后启动报 “backend identity does not match manifest”。",
   "localizations": {
     "zh-CN": {
       "name": "OPC UA",
-      "description": "浏览 PLC 和 OPC UA 服务器的地址空间，按数据类型读取节点值；改值后点击「写入」按钮才下发。"
+      "description": "浏览 PLC 和 OPC UA 服务器的地址空间，按数据类型读取与写入节点值。主机/端口/凭据都在工作台「设备」面板里配置，新建连接只填工作区名称；默认校验证书。工作台不内嵌 AI 入口，AI 统一走 DBX 全局 AI 面板，通过 12 个 MCP 工具操作同一台设备（浏览、读取、标量/批量写入需 confirm，以及插件自管的多设备表）。"
     }
   }
 }

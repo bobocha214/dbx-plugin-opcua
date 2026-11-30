@@ -3,15 +3,15 @@
   "manifest_version": 1,
   "id": "io.github.yuzhi.opcua",
   "name": "OPC UA",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "yuzhi",
-  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. Connects directly to the opc.tcp://host:port you enter (default 4840). Server certificates are verified by default; only enable 'trust any certificate' on an isolated network. Watched values are edited in place and only sent to the device when you click 写入 (Write).",
-  "source": "https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.2.2",
+  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. Devices are configured inside the workbench (host, port, credentials and the trust-any-certificate switch live there), so creating a connection only asks for a workspace name. Server certificates are verified by default; only enable 'trust any certificate' on an isolated network. Watched values are edited in place and only sent to the device when you click 写入 (Write). Exposes OPC UA read and write tools to the DBX AI agent and external MCP clients; every write must pass `confirm: true`.",
+  "source": "https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.3.0",
   "homepage": "https://github.com/bobocha214/dbx-plugin-opcua",
   "icon": "assets/plugin.svg",
   "engines": {
-    "dbx": ">=0.5.68",
-    "host_api": "1"
+    "dbx": ">=0.6.60",
+    "host_api": "^1.4.0"
   },
   "permissions": [
     "host.workbench",
@@ -37,55 +37,24 @@
       "label": "OPC UA",
       "icon": "assets/plugin.svg",
       "database_type": "opcua",
-      "description": "Connect to an OPC UA server such as a PLC or an industrial gateway.",
+      "description": "创建一个空的 OPC UA 工作区；主机、端口、用户名与密码都在工作台里按设备配置。",
       "fields": [
         {
           "key": "display_name",
-          "label": "Connection name",
+          "label": "Workspace name",
           "type": "text",
-          "default": "OPC UA",
           "binding": "name",
+          "default": "OPC UA device",
+          "description": "Only labels the workspace. Host, port and credentials belong to each device inside the workbench.",
           "required": true
-        },
-        {
-          "key": "endpoint",
-          "label": "Host",
-          "type": "text",
-          "default": "localhost",
-          "binding": "host",
-          "required": true
-        },
-        {
-          "key": "port",
-          "label": "Port",
-          "type": "number",
-          "default": 4840,
-          "binding": "port",
-          "required": true
-        },
-        {
-          "key": "username",
-          "label": "User name",
-          "type": "text",
-          "binding": "username"
-        },
-        {
-          "key": "password",
-          "label": "Password",
-          "type": "password",
-          "binding": "secret"
-        },
-        {
-          "key": "trust_insecure",
-          "label": "信任任意服务器证书（不安全）",
-          "type": "boolean",
-          "default": false,
-          "binding": "config",
-          "description": "默认关闭。开启后会接受任何服务器证书、不再校验其证书链与主机名，仅建议在内网等可信环境勾选——若使用用户名/密码认证，开启后中间人可能冒充服务器并窃取凭据。"
         }
       ],
       "workbench": "io.github.yuzhi.opcua.workbench",
-      "capabilities": ["test", "connect", "disconnect"]
+      "capabilities": [
+        "test",
+        "connect",
+        "disconnect"
+      ]
     },
     {
       "type": "workbench",
@@ -93,28 +62,71 @@
       "label": "OPC UA browser",
       "description": "Browse the OPC UA address space, then read and write node values.",
       "icon": "assets/plugin.svg"
+    },
+    {
+      "type": "mcp",
+      "id": "io.github.yuzhi.opcua.mcp",
+      "description": "OPC UA tools over DBX host connections and a plugin-managed multi-device registry: browse, read, confirmation-gated scalar/batch write, and device management.",
+      "ai_tools": true,
+      "external_tools": true,
+      "tools": {
+        "roots": {
+          "access": "read"
+        },
+        "browse": {
+          "access": "read"
+        },
+        "read": {
+          "access": "read"
+        },
+        "read_many": {
+          "access": "read"
+        },
+        "list_devices": {
+          "access": "read"
+        },
+        "write": {
+          "access": "write"
+        },
+        "write_many": {
+          "access": "write"
+        },
+        "add_device": {
+          "access": "write"
+        },
+        "configure_device": {
+          "access": "write"
+        },
+        "connect_device": {
+          "access": "write"
+        },
+        "disconnect_device": {
+          "access": "write"
+        },
+        "remove_device": {
+          "access": "write"
+        }
+      }
     }
   ],
   "localizations": {
     "zh-CN": {
       "name": "OPC UA",
-      "description": "OPC UA 客户端读写插件：连接 PLC/服务器，浏览地址空间，读取与写入节点值。会直连你填写的 opc.tcp://主机:端口（默认 4840）；默认校验证书，仅在内网等可信环境才勾选“信任任意证书”；在点位区就地改值后，只有点击「写入」按钮才会下发。",
+      "description": "OPC UA 客户端读写插件：连接 PLC/服务器，浏览地址空间，读取与写入节点值。主机、端口与凭据都在工作台里按设备配置，新建连接时只需填个工作区名称；默认校验证书，仅在内网等可信环境才勾选“信任任意证书”；在点位区就地改值后，只有点击「写入」按钮才会下发。",
       "contributions": {
         "io.github.yuzhi.opcua.connection": {
           "label": "OPC UA 连接",
-          "description": "连接到 OPC UA 服务器 / PLC。",
+          "description": "创建一个空的 OPC UA 工作区；主机、端口、凭据与证书选项都在工作台里配置。",
           "fields": {
-            "display_name": { "label": "连接名称" },
-            "endpoint": { "label": "主机" },
-            "port": { "label": "端口" },
-            "username": { "label": "用户名" },
-            "password": { "label": "密码" },
-            "trust_insecure": { "label": "信任任意服务器证书（不安全）", "description": "默认关闭。开启后会接受任何服务器证书、不再校验其证书链与主机名，仅建议在内网等可信环境勾选——若使用用户名/密码认证，开启后中间人可能冒充服务器并窃取凭据。" }
+            "display_name": {
+              "label": "工作区名称",
+              "description": "只用于标识这个工作区。主机、端口、用户名与密码属于工作台里的每台设备。"
+            }
           }
         },
         "io.github.yuzhi.opcua.workbench": {
           "label": "OPC UA 浏览器",
-          "description": "浏览 OPC UA 地址空间，读取与写入节点值。"
+          "description": "浏览 OPC UA 地址空间，读取与写入节点值；在主机上配置并连接设备。"
         }
       }
     }
