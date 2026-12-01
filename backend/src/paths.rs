@@ -78,7 +78,15 @@ pub fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> 
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
+        // Both extension traits are required and neither is implied by the other:
+        //   * `OpenOptionsExt`    -> `.mode(0o600)` on `OpenOptions` (create mode)
+        //   * `PermissionsExt`    -> `fs::Permissions::from_mode(0o600)` below
+        // `from_mode` is an *associated function of a trait*, not of the struct, so
+        // without `PermissionsExt` in scope this block is E0599 on every Unix
+        // target. Windows never compiles it (the `not(unix)` arm below is used
+        // instead), so a missing import here only breaks the Linux/macOS runners --
+        // exactly what shipped the asset-less v0.3.1 release.
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let mut f = fs::OpenOptions::new()
             .write(true)
             .create(true)
