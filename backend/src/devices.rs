@@ -5,12 +5,19 @@
 //! resolved `lifecycle`. This registry is the plugin's *own* device list so AI /
 //! MCP tools can add, configure and use OPC UA endpoints by a short `device_id`.
 //!
-//! Storage: `%APPDATA%/dbx-opcua/devices.json` on Windows,
-//! `$HOME/.config/dbx-opcua/devices.json` elsewhere. Passwords are obfuscated
-//! (XOR + hex) to avoid clear-text on disk. This is **not** strong encryption —
-//! it only stops casual reading; treat the file as sensitive.
+//! **Passwords are never persisted.** An earlier version stored an XOR-obfuscated
+//! password in this file, which is equivalent to clear text: the mask is a
+//! compile-time constant, so any reader can invert it. Now the file holds only
+//! non-sensitive fields (id, name, host, port, username, trust flag) and the
+//! password lives in this process's memory for the lifetime of the sidecar.
+//! Nothing is lost for the host path: when the UI drives a device, the password
+//! travels from the form to `device/connect` in memory, exactly like a session.
+//!
+//! Storage: `<user data dir>/dbx-opcua/devices.json` (0700 directory, 0600 file on
+//! Unix). With no per-user directory available the registry stays in memory only.
 
 use crate::log_err;
+use crate::paths;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -18,84 +25,20 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-const MASK: &[u8] = b"dbx-opcua-device-secret-v1";
 const DEFAULT_PORT: u16 = 4840;
 const MAX_DEVICES: usize = 256;
 
-fn registry_path() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        if !appdata.is_empty() {
-            return PathBuf::from(appdata).join("dbx-opcua").join("devices.json");
-        }
-    }
-    if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
-        if !home.is_empty() {
-            return PathBuf::from(home)
-                .join(".config")
-                .join("dbx-opcua")
-                .join("devices.json");
-        }
-    }
-    std::env::temp_dir().join("dbx-opcua-devices.json")
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0xf) as usize] as char);
-    }
-    out
-}
-
-fn hex_decode(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
-        return None;
-    }
-    let b = s.as_bytes();
-    let val = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    };
-    let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in b.chunks(2) {
-        out.push((val(pair[0])? << 4) | val(pair[1])?);
-    }
-    Some(out)
-}
-
-/// Obfuscate a secret for at-rest storage. Not cryptography — see module docs.
-pub fn obfuscate(plain: &str) -> String {
-    let masked: Vec<u8> = plain
-        .as_bytes()
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ MASK[i % MASK.len()])
-        .collect();
-    hex_encode(&masked)
-}
-
-pub fn deobfuscate(enc: &str) -> Option<String> {
-    let bytes = hex_decode(enc)?;
-    let plain: Vec<u8> = bytes
-        .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ MASK[i % MASK.len()])
-        .collect();
-    String::from_utf8(plain).ok()
-}
-
+/// Non-sensitive device record as stored on disk.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DeviceConfig {
     pub id: String,
     pub name: String,
     pub host: String,
     pub port: u16,
+    #[serde(default)]
     pub username: Option<String>,
-    pub password_enc: Option<String>,
+    /// Only settable from the workbench UI. MCP may never flip this: accepting any
+    /// server certificate turns username/password auth into an MITM target.
     #[serde(default)]
     pub trust_insecure: bool,
     #[serde(default)]
@@ -103,26 +46,23 @@ pub struct DeviceConfig {
 }
 
 impl DeviceConfig {
-    fn password(&self) -> Option<String> {
-        self.password_enc.as_ref().and_then(|s| deobfuscate(s))
-    }
-
-    fn public(&self) -> Value {
+    fn public(&self, has_password: bool) -> Value {
         json!({
             "id": self.id,
             "name": self.name,
             "host": self.host,
             "port": self.port,
             "username": self.username,
-            "hasPassword": self.password_enc.is_some(),
+            "hasPassword": has_password,
             "trustInsecure": self.trust_insecure,
             "description": self.description,
         })
     }
 
     /// Build the params shape `connection_from()` expects, with a namespaced id
-    /// so plugin-managed devices never collide with DBX host connections.
-    fn connection_params(&self) -> Value {
+    /// so plugin-managed devices never collide with DBX host connections. The
+    /// password is injected by the caller from memory, never read from disk.
+    fn connection_params(&self, password: Option<&str>) -> Value {
         let mut v = json!({
             "id": format!("device:{}", self.id),
             "host": self.host,
@@ -132,7 +72,7 @@ impl DeviceConfig {
         if let Some(user) = &self.username {
             v["username"] = json!(user);
         }
-        if let Some(pass) = self.password() {
+        if let Some(pass) = password {
             v["password"] = json!(pass);
             v["secret"] = json!(pass);
         }
@@ -156,7 +96,10 @@ pub type Devices = Arc<Mutex<DeviceRegistry>>;
 
 pub struct DeviceRegistry {
     devices: HashMap<String, DeviceConfig>,
-    path: PathBuf,
+    /// Session-only credentials, keyed by device id. Never serialized.
+    passwords: HashMap<String, String>,
+    /// `None` when no per-user directory exists: the registry then lives in memory.
+    path: Option<PathBuf>,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -175,50 +118,108 @@ fn read_str(args: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn parse_port(v: Option<&Value>) -> Result<u16, String> {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|x| u16::try_from(x).ok())
+            .filter(|x| *x > 0)
+            .ok_or_else(|| "port 必须是 1..65535 的整数".to_string()),
+        Some(Value::String(s)) => s
+            .parse::<u16>()
+            .ok()
+            .filter(|x| *x > 0)
+            .ok_or_else(|| "port 必须是 1..65535 的整数".to_string()),
+        Some(_) => Err("port 必须是 1..65535 的整数".to_string()),
+        None => Ok(DEFAULT_PORT),
+    }
+}
+
+/// `add_device` / `configure_device` refuse credential fields outright. They are
+/// exposed to the model and to external MCP clients, so a password argument would
+/// end up in prompts, transcripts and third-party logs.
+pub fn reject_credentials(args: &Value) -> Result<(), String> {
+    for key in ["password", "secret"] {
+        if args.get(key).is_some() {
+            return Err(format!(
+                "不接受 {} 参数：MCP 工具不得传输凭据。请在工作台「设备」面板填写密码（仅保存在内存中）。",
+                key
+            ));
+        }
+    }
+    if args.get("trust_insecure").is_some() {
+        return Err(
+            "不接受 trust_insecure 参数：信任任意服务器证书只能由人在工作台「设备」面板里开启。"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 impl DeviceRegistry {
     pub fn new() -> Self {
-        let path = registry_path();
+        let path = paths::user_dir("dbx-opcua").map(|d| d.join("devices.json"));
         let mut devices = HashMap::new();
-        if path.exists() {
-            match fs::read_to_string(&path) {
-                Ok(text) => match serde_json::from_str::<RegistryFile>(&text) {
-                    Ok(file) => {
-                        for d in file.devices {
-                            if valid_id(&d.id) {
-                                devices.insert(d.id.clone(), d);
+        if let Some(path) = path.as_ref() {
+            if path.exists() {
+                match fs::read_to_string(path) {
+                    Ok(text) => match serde_json::from_str::<RegistryFile>(&text) {
+                        Ok(file) => {
+                            for d in file.devices {
+                                if valid_id(&d.id) {
+                                    devices.insert(d.id.clone(), d);
+                                }
                             }
                         }
-                    }
-                    Err(e) => log_err(format!(
-                        "设备注册表解析失败（{}），将以空表启动：{}",
-                        path.display(),
-                        e
-                    )),
-                },
-                Err(e) => log_err(format!("读取设备注册表失败：{}", e)),
+                        Err(e) => log_err(format!(
+                            "设备注册表解析失败（{}），将以空表启动：{}",
+                            path.display(),
+                            e
+                        )),
+                    },
+                    Err(e) => log_err(format!("读取设备注册表失败：{}", e)),
+                }
             }
+        } else {
+            log_err(
+                "找不到用户数据目录（LOCALAPPDATA/APPDATA 或 XDG_DATA_HOME/HOME）：设备表只在本次运行的内存中保留，不会写入磁盘。"
+                    .to_string(),
+            );
         }
-        Self { devices, path }
+        Self {
+            devices,
+            passwords: HashMap::new(),
+            path,
+        }
     }
 
     fn save(&self) -> Result<(), String> {
+        // No private location available: keep the data in memory rather than
+        // writing it somewhere shared like /tmp.
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
         let file = RegistryFile {
             version: 1,
             devices: self.devices.values().cloned().collect(),
         };
         let text = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("序列化设备注册表失败：{}", e))?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir).map_err(|e| format!("创建设备目录失败：{}", e))?;
+        if let Some(dir) = path.parent() {
+            paths::ensure_private_dir(dir).map_err(|e| format!("创建设备目录失败：{}", e))?;
         }
-        let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, text).map_err(|e| format!("写入设备注册表失败：{}", e))?;
+        let tmp = path.with_extension("json.tmp");
+        paths::write_private(&tmp, &text).map_err(|e| format!("写入设备注册表失败：{}", e))?;
         // On Windows rename fails if the destination exists; remove it first.
-        if self.path.exists() {
-            fs::remove_file(&self.path).map_err(|e| format!("替换设备注册表失败：{}", e))?;
+        if path.exists() {
+            fs::remove_file(path).map_err(|e| format!("替换设备注册表失败：{}", e))?;
         }
-        fs::rename(&tmp, &self.path).map_err(|e| format!("提交设备注册表失败：{}", e))?;
+        fs::rename(&tmp, path).map_err(|e| format!("提交设备注册表失败：{}", e))?;
         Ok(())
+    }
+
+    fn has_password(&self, id: &str) -> bool {
+        self.passwords.contains_key(id)
     }
 
     pub fn add(&mut self, args: &Value) -> Result<Value, String> {
@@ -234,35 +235,19 @@ impl DeviceRegistry {
         }
         let name = read_str(args, "name").unwrap_or_else(|| id.clone());
         let host = read_str(args, "host").ok_or_else(|| "缺少设备参数：host".to_string())?;
-        let port = match args.get("port") {
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .and_then(|v| u16::try_from(v).ok())
-                .filter(|v| *v > 0)
-                .ok_or_else(|| "port 必须是 1..65535 的整数".to_string())?,
-            Some(Value::String(s)) => s
-                .parse::<u16>()
-                .ok()
-                .filter(|v| *v > 0)
-                .ok_or_else(|| "port 必须是 1..65535 的整数".to_string())?,
-            None => DEFAULT_PORT,
-            _ => return Err("port 必须是 1..65535 的整数".to_string()),
-        };
-        let password = read_str(args, "password").or_else(|| read_str(args, "secret"));
         let cfg = DeviceConfig {
             id: id.clone(),
             name,
             host,
-            port,
+            port: parse_port(args.get("port"))?,
             username: read_str(args, "username"),
-            password_enc: password.map(|p| obfuscate(&p)),
             trust_insecure: args
                 .get("trust_insecure")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
             description: read_str(args, "description").unwrap_or_default(),
         };
-        let out = cfg.public();
+        let out = cfg.public(self.has_password(&id));
         self.devices.insert(id, cfg);
         self.save()?;
         Ok(out)
@@ -270,6 +255,7 @@ impl DeviceRegistry {
 
     pub fn configure(&mut self, args: &Value) -> Result<Value, String> {
         let id = read_str(args, "id").ok_or_else(|| "缺少设备参数：id".to_string())?;
+        let has_password = self.has_password(&id);
         let cfg = self
             .devices
             .get_mut(&id)
@@ -281,27 +267,11 @@ impl DeviceRegistry {
         if let Some(v) = read_str(args, "host") {
             cfg.host = v;
         }
-        if let Some(v) = args.get("port") {
-            cfg.port = match v {
-                Value::Number(n) => n
-                    .as_u64()
-                    .and_then(|x| u16::try_from(x).ok())
-                    .filter(|x| *x > 0)
-                    .ok_or_else(|| "port 必须是 1..65535 的整数".to_string())?,
-                Value::String(s) => s
-                    .parse::<u16>()
-                    .ok()
-                    .filter(|x| *x > 0)
-                    .ok_or_else(|| "port 必须是 1..65535 的整数".to_string())?,
-                _ => return Err("port 必须是 1..65535 的整数".to_string()),
-            };
+        if args.get("port").is_some() {
+            cfg.port = parse_port(args.get("port"))?;
         }
         if args.get("username").is_some() {
             cfg.username = read_str(args, "username");
-        }
-        if args.get("password").is_some() || args.get("secret").is_some() {
-            let pass = read_str(args, "password").or_else(|| read_str(args, "secret"));
-            cfg.password_enc = pass.map(|p| obfuscate(&p));
         }
         if let Some(v) = args.get("trust_insecure").and_then(Value::as_bool) {
             cfg.trust_insecure = v;
@@ -309,7 +279,7 @@ impl DeviceRegistry {
         if args.get("description").is_some() {
             cfg.description = read_str(args, "description").unwrap_or_default();
         }
-        let out = cfg.public();
+        let out = cfg.public(has_password);
         self.save()?;
         Ok(out)
     }
@@ -319,28 +289,61 @@ impl DeviceRegistry {
         self.devices
             .remove(&id)
             .ok_or_else(|| format!("设备 '{}' 不存在", id))?;
+        self.passwords.remove(&id);
         self.save()?;
         Ok(json!({ "id": id, "removed": true }))
     }
 
+    /// Store a password for this process only. Returns whether one is now held.
+    pub fn set_password(&mut self, id: &str, password: Option<&str>) -> Result<bool, String> {
+        if !self.devices.contains_key(id) {
+            return Err(format!("设备 '{}' 不存在", id));
+        }
+        match password.map(str::trim).filter(|p| !p.is_empty()) {
+            Some(p) => {
+                self.passwords.insert(id.to_string(), p.to_string());
+                Ok(true)
+            }
+            // An empty value clears the in-memory password (no disk state to touch).
+            None => {
+                self.passwords.remove(id);
+                Ok(false)
+            }
+        }
+    }
+
     pub fn list(&self) -> Value {
-        let mut list: Vec<Value> = self.devices.values().map(|d| d.public()).collect();
+        let mut list: Vec<Value> = self
+            .devices
+            .values()
+            .map(|d| d.public(self.has_password(&d.id)))
+            .collect();
         list.sort_by(|a, b| {
             a["id"]
                 .as_str()
                 .unwrap_or("")
                 .cmp(b["id"].as_str().unwrap_or(""))
         });
-        json!({ "devices": list, "count": list.len(), "path": self.path.display().to_string() })
+        json!({
+            "devices": list,
+            "count": list.len(),
+            "path": self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+            "persisted": self.path.is_some(),
+        })
     }
 
     pub fn get(&self, id: &str) -> Option<&DeviceConfig> {
         self.devices.get(id)
     }
 
+    /// Public view of one device (never contains the password).
+    pub fn public_device(&self, id: &str) -> Option<Value> {
+        self.get(id).map(|d| d.public(self.has_password(id)))
+    }
+
     pub fn connection_params(&self, id: &str) -> Result<Value, String> {
         self.get(id)
-            .map(|d| d.connection_params())
+            .map(|d| d.connection_params(self.passwords.get(id).map(String::as_str)))
             .ok_or_else(|| format!("设备 '{}' 不存在；请先用 add_device 添加", id))
     }
 
@@ -355,14 +358,16 @@ impl DeviceRegistry {
 mod tests {
     use super::*;
 
-    #[test]
-    fn obfuscation_round_trip_and_not_cleartext() {
-        let secret = "hunter2";
-        let enc = obfuscate(secret);
-        assert_ne!(enc, secret);
-        assert!(!enc.contains(secret));
-        assert_eq!(deobfuscate(&enc).as_deref(), Some(secret));
-        assert_eq!(deobfuscate("xyz"), None);
+    fn cfg() -> DeviceConfig {
+        DeviceConfig {
+            id: "plc1".into(),
+            name: "PLC 1".into(),
+            host: "10.0.0.1".into(),
+            port: 4840,
+            username: Some("opc".into()),
+            trust_insecure: false,
+            description: String::new(),
+        }
     }
 
     #[test]
@@ -376,23 +381,68 @@ mod tests {
     }
 
     #[test]
-    fn device_connection_params_namespace_and_secret() {
-        let cfg = DeviceConfig {
-            id: "plc1".into(),
-            name: "PLC 1".into(),
-            host: "10.0.0.1".into(),
-            port: 4840,
-            username: Some("opc".into()),
-            password_enc: Some(obfuscate("pass")),
-            trust_insecure: false,
-            description: String::new(),
-        };
-        let p = cfg.connection_params();
+    fn device_connection_params_namespace_and_memory_password() {
+        let c = cfg();
+        let p = c.connection_params(Some("pass"));
         assert_eq!(p["id"], json!("device:plc1"));
         assert_eq!(p["password"], json!("pass"));
         assert_eq!(p["secret"], json!("pass"));
-        let public = cfg.public();
+
+        // Without an in-memory password nothing secret is emitted.
+        let p = c.connection_params(None);
+        assert!(p.get("password").is_none());
+        assert!(p.get("secret").is_none());
+    }
+
+    #[test]
+    fn public_view_never_contains_the_password() {
+        let public = cfg().public(true);
         assert!(public.get("password").is_none());
+        assert!(public.get("secret").is_none());
         assert_eq!(public["hasPassword"], json!(true));
+    }
+
+    #[test]
+    fn persisted_record_has_no_secret_field() {
+        // Regression guard: passwords used to be XOR-obfuscated into this file,
+        // which is reversible with the compiled-in mask and thus clear text.
+        let text = serde_json::to_string(&RegistryFile {
+            version: 1,
+            devices: vec![cfg()],
+        })
+        .unwrap();
+        for needle in ["password", "secret", "password_enc", "obfuscated"] {
+            assert!(
+                !text.to_lowercase().contains(needle),
+                "persisted device record must not contain '{}': {}",
+                needle,
+                text
+            );
+        }
+    }
+
+    #[test]
+    fn credential_arguments_are_rejected() {
+        assert!(reject_credentials(&json!({ "password": "x" })).is_err());
+        assert!(reject_credentials(&json!({ "secret": "x" })).is_err());
+        assert!(reject_credentials(&json!({ "trust_insecure": true })).is_err());
+        assert!(reject_credentials(&json!({ "id": "plc1", "host": "10.0.0.1" })).is_ok());
+    }
+
+    #[test]
+    fn memory_password_is_session_scoped() {
+        let mut reg = DeviceRegistry {
+            devices: HashMap::new(),
+            passwords: HashMap::new(),
+            path: None,
+        };
+        reg.add(&json!({ "id": "plc1", "host": "10.0.0.1" })).unwrap();
+        assert_eq!(reg.list()["devices"][0]["hasPassword"], json!(false));
+        assert!(reg.set_password("plc1", Some("s3cret")).unwrap());
+        assert_eq!(reg.list()["devices"][0]["hasPassword"], json!(true));
+        assert_eq!(reg.connection_params("plc1").unwrap()["password"], json!("s3cret"));
+        // Removing the device also drops its credential.
+        reg.remove(&json!({ "id": "plc1" })).unwrap();
+        assert!(!reg.passwords.contains_key("plc1"));
     }
 }

@@ -17,7 +17,8 @@
 //!   * opcua/write              -> write a scalar Value to a node
 //!   * mcp/tools                -> MCP tool catalogue for DBX AI / external MCP
 //!   * mcp/call                 -> run a tool, returning an MCP CallToolResult
-//!   * device/list|add|configure|remove -> plugin-managed multi-device registry
+//!   * device/list|add|configure|remove|connect|disconnect -> plugin-managed device registry
+//!     (non-sensitive fields on disk; passwords stay in this process's memory)
 //!
 //! MCP tools support two connection modes: host `lifecycle`, or `device_id`
 //! pointing at the plugin's own registry (managed by add_device/configure_device).
@@ -25,6 +26,7 @@
 
 mod devices;
 mod mcp;
+mod paths;
 
 use devices::DeviceRegistry;
 use std::collections::hash_map::DefaultHasher;
@@ -81,11 +83,23 @@ struct ConnectionFields {
 }
 
 /// Where to keep the OPC UA client's PKI material (application-instance key pair and the
-/// server-trust store). We point it at a throwaway directory under the system temp dir
-/// rather than the package directory, so the self-signed client key is never written
-/// inside the installed plugin and does not survive between runs.
-fn pki_dir() -> std::path::PathBuf {
-    std::env::temp_dir().join("dbx-opcua-sidecar-pki")
+/// server-trust store).
+///
+/// This used to be a fixed path under the system temp dir, which is shared on Unix: the
+/// generated private key landed in a world-readable location with a predictable name.
+/// It is now a per-user directory created 0700 (`~/.local/share/dbx-opcua/pki`, or
+/// `%LOCALAPPDATA%\dbx-opcua\pki`), and there is no temp fallback — refusing to start is
+/// better than writing a key somewhere another account can read.
+fn pki_dir() -> Result<std::path::PathBuf, String> {
+    let dir = paths::user_dir("dbx-opcua")
+        .map(|d| d.join("pki"))
+        .ok_or_else(|| {
+            "找不到用户数据目录（LOCALAPPDATA/APPDATA 或 XDG_DATA_HOME/HOME），无法创建 OPC UA 客户端证书目录"
+                .to_string()
+        })?;
+    paths::ensure_private_dir(&dir)
+        .map_err(|e| format!("创建证书目录 {} 失败：{}", dir.display(), e))?;
+    Ok(dir)
 }
 
 /// Deserialize a connection request into `ConnectionFields`, resolving the
@@ -163,7 +177,7 @@ async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::t
     let mut builder = ClientBuilder::new()
         .application_name("dbx-opcua-sidecar")
         .application_uri("urn:dbx:opcua-sidecar")
-        .pki_dir(pki_dir())
+        .pki_dir(pki_dir()?)
         .create_sample_keypair(true)
         .session_retry_limit(0); // fail fast on a bad endpoint
     if conn.trust_insecure {
@@ -1026,7 +1040,21 @@ async fn dispatch(
         }
         "device/add" => {
             let mut guard = devices.lock().unwrap();
-            guard.add(params)
+            guard.add(params)?;
+            let id = params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "Missing id".to_string())?
+                .to_string();
+            // The workbench form may carry a password; it stays in memory only.
+            if params.get("password").is_some() || params.get("secret").is_some() {
+                let pass = params
+                    .get("password")
+                    .or_else(|| params.get("secret"))
+                    .and_then(Value::as_str);
+                guard.set_password(&id, pass)?;
+            }
+            Ok(guard.public_device(&id).unwrap_or(Value::Null))
         }
         "device/configure" => {
             let id = params
@@ -1036,12 +1064,21 @@ async fn dispatch(
                 .to_string();
             let out = {
                 let mut guard = devices.lock().unwrap();
-                guard.configure(params)?
+                guard.configure(params)?;
+                if params.get("password").is_some() || params.get("secret").is_some() {
+                    let pass = params
+                        .get("password")
+                        .or_else(|| params.get("secret"))
+                        .and_then(Value::as_str);
+                    guard.set_password(&id, pass)?;
+                }
+                guard.public_device(&id).unwrap_or(Value::Null)
             };
             let key = format!("device:{}", id);
             if let Some(old) = sessions.lock().unwrap().remove(&key) {
                 old._loop_handle.abort();
             }
+            unbind_session_everywhere(&key);
             Ok(out)
         }
         "device/remove" => {
@@ -1126,7 +1163,15 @@ async fn dispatch(
                 Some(conn_id) if !conn_id.is_empty() => unbind_active(conn_id, &key),
                 _ => unbind_session_everywhere(&key),
             }
-            let removed = sessions.lock().unwrap().remove(&key).is_some();
+            // Dropping a JoinHandle only detaches the task: the event loop and its
+            // socket would keep running, so abort it explicitly.
+            let removed = match sessions.lock().unwrap().remove(&key) {
+                Some(old) => {
+                    old._loop_handle.abort();
+                    true
+                }
+                None => false,
+            };
             Ok(json!({ "success": true, "id": id, "disconnected": removed }))
         }
         _ => Err(format!("Method not found: {}", method)),

@@ -60,8 +60,8 @@ dbx-plugin package . --target windows-x64 --output-dir dist
 产物（未签名审核候选包）：
 
 ```
-dist/io.github.yuzhi.opcua-0.3.0-<target>.dbxp
-dist/io.github.yuzhi.opcua-0.3.0-<target>.artifact.json
+dist/io.github.yuzhi.opcua-0.3.1-<target>.dbxp
+dist/io.github.yuzhi.opcua-0.3.1-<target>.artifact.json
 ```
 
 ### 升级版本号（必须三处同步）
@@ -84,7 +84,7 @@ dist/io.github.yuzhi.opcua-0.3.0-<target>.artifact.json
 | Git 标签、Release 标题、`.dbx-store.json` 的 `releaseNotes` 首行 | `vX.Y.Z` | 面向人的展示名 |
 | 产物文件名（`.dbxp` / `.artifact.json`） | `<plugin-id>-X.Y.Z-<target>.dbxp` | `dbx-plugin` CLI 默认命名，**不要改名**：商店候选 URL 与签名工作流的逐字节校验都按这个名字生成 |
 
-即：包内与产物一律 `0.3.0`，凡是「说给人听」的地方统一 `v0.3.0`。
+即：包内与产物一律 `0.3.1`，凡是「说给人听」的地方统一 `v0.3.1`。
 
 本地安装测试：在 DBX 插件中心开启「允许安装未签名开发包」后安装该 `.dbxp`。
 
@@ -210,7 +210,7 @@ OPC UA 主机、端口、用户名、密码与「信任任意证书」都在**�
 已保存的设备之间切换**点一下列表里的设备名即可**：立刻建会话、刷新地址空间，并按新设备回读点位区；`断开` 只断当前会话，删除才移除配置。只有修改端点/凭据才需要点「保存并连接」——表单有未保存修改时切换会先确认是否丢弃。
 
 > 一台工作区可以保存多台设备（多个 IP）：在「设备」面板左侧列表点选即可切换，切走后旧的会话保留，`删除` 会同时断开会话。
-> 安全边界：宿主返回给 UI 的连接列表是**脱敏的**（形如 `{ id, providerId, name, label }`），凭据只存在于本机设备表（混淆存储，非强加密）与侧车内存中。
+> 安全边界：宿主返回给 UI 的连接列表是**脱敏的**（形如 `{ id, providerId, name, label }`）。设备密码只存在于侧车进程内存中，既不进设备表文件，也不进任何工具参数。
 
 ### 界面布局（三栏）
 - **顶部**：状态条。左侧是插件名，右侧是**当前工作区名 + 连接状态**与「设备」按钮；连接由宿主打开工作区时确定，页面不提供切换入口。
@@ -289,14 +289,14 @@ OPC UA 主机、端口、用户名、密码与「信任任意证书」都在**�
 | `browse` | `read` | 子节点，**最多 200 条并标记 `truncated`**；工作台浏览不受此限制 |
 | `read` | `read` | 单节点值、类型、状态码与时间戳 |
 | `read_many` | `read` | 批量读，最多 500 点 |
-| `write` | `write` | 标量写入：`confirm: true` 单次下发（先回读当前值、写后回读校验），也可用两阶段 `preview_token`；标 `destructiveHint: true` |
-| `write_many` | `write` | 批量标量写入（最多 100 点），`confirm: true` 单次下发，逐点独立结果 |
-| `add_device` | `write` | 在插件自管设备表新增设备（id/host/port/凭据） |
-| `configure_device` | `write` | 修改设备配置；改连接参数会丢弃旧会话 |
-| `list_devices` | `read` | 列出所有自管设备（不返回密码）与连接状态 |
-| `remove_device` | `write` | 删除设备并断开会话 |
-| `connect_device` | `write` | 主动连接一个自管设备（读写也会按需自动连接） |
-| `disconnect_device` | `write` | 断开会话但保留设备配置 |
+| `write` | `write` | 标量写入：`confirm: true` 才下发（先读当前值，写后**回读比对**，结果 `outcome=verified`）；不确认只预览；也可用两阶段 `preview_token`；标 `destructiveHint: true` |
+| `write_many` | `write` | 批量标量写入（最多 100 点），`confirm: true` 才逐点下发并逐点回读比对，逐点独立结果 |
+| `add_device` | `write` | 新增自管设备（id/name/host/port/username/备注）；**不接受密码或 trust_insecure**；需 `confirm: true` |
+| `configure_device` | `write` | 修改非敏感配置；改连接参数会丢弃旧会话；需 `confirm: true` |
+| `list_devices` | `read` | 列出所有自管设备（不返回密码，只有 `hasPassword`）与连接状态 |
+| `remove_device` | `write` | 删除设备、断开会话并解除工作台绑定；需 `confirm: true` |
+| `connect_device` | `write` | 主动连接一个自管设备（读写也会按需自动连接）；需 `confirm: true` |
+| `disconnect_device` | `write` | 断开会话但保留设备配置；需 `confirm: true` |
 
 只读工具带 `annotations.readOnlyHint: true`，宿主可直接执行；`write` / `write_many` / 设备管理类工具没有该标注，内置 Agent 会逐次请求用户确认，外部 MCP 需要用户在「设置 → MCP → 能力」中提升访问上限并授权。**12 个工具全部声明为 `read` 或 `write`，没有 `full` 级**，所以在 MCP 能力页选择「读写」上限即可授权全部工具（与 Modbus 插件一致）。工具对外名称为 `opcua__<工具名>`，外部 MCP 为 `dbx_opcua__<工具名>`。
 
@@ -311,25 +311,29 @@ sidecar 给每个会话记录连接身份指纹（host/port/user/secret/trust �
 
 ### 多设备管理
 
-插件自管设备表存于 `%APPDATA%/dbx-opcua/devices.json`（Windows）或 `$HOME/.config/dbx-opcua/devices.json`。密码做 XOR + hex 混淆存储（**不是强加密**，仅防明文直读，请把它当敏感文件、仅在内网可信环境使用），任何工具输出与日志都不会回显密码，只返回 `hasPassword` 布尔标记。
+插件自管设备表只存**非敏感字段**（id、名称、主机、端口、用户名、信任开关、备注），位于 `<用户数据目录>/dbx-opcua/devices.json`（Windows `%LOCALAPPDATA%\dbx-opcua\`，Unix `$XDG_DATA_HOME/dbx-opcua/` 或 `~/.local/share/dbx-opcua/`），Unix 下目录 0700、文件 0600。没有用户数据目录时只在内存中保留，绝不退回 `/tmp` 之类的共享位置。
+
+**密码不落盘**：它只存在侧车进程内存里，由工作台「设备」面板输入，随 `device/connect` 一起使用；侧车退出即消失。MCP 的 `add_device` / `configure_device` 明确拒绝 `password`、`secret`、`trust_insecure` 参数（传入即报错），凭据不会经过模型提示词、对话历史或外部 MCP 客户端。「信任任意服务器证书」同样只能由人在界面里勾选。
+
+所有会改变状态或发起连接的工具（`add_device` / `configure_device` / `remove_device` / `connect_device` / `disconnect_device`）都需要 `confirm: true`：不确认时只返回 `requiresConfirmation` 与 `target` 摘要，不做任何操作。
 
 典型流程（AI / MCP）：
 
-1. `add_device({ id:"plc1", host:"10.0.0.1", port:4840, username:"opc", password:"..." })` — 创建设备
+1. `add_device({ id:"plc1", name:"1 号线", host:"10.0.0.1", port: 4840, username:"opc", confirm:true })` — 新增设备（匿名访问）
 2. `list_devices()` — 确认设备与连接状态
 3. `read({ device_id:"plc1", node_id:"ns=2;s=Channel1.Temp" })` — 读任意设备的点位
 4. `read_many({ device_id:"plc1", node_ids:[...] })` — 批量读
-5. `configure_device({ id:"plc1", port:4841 })` — 改配置后旧会话自动丢弃
-6. `remove_device({ id:"plc1" })` — 删除
+5. `configure_device({ id:"plc1", port:4841, confirm:true })` — 改配置后旧会话自动丢弃
+6. `remove_device({ id:"plc1", confirm:true })` — 删除
 
-`device_id` 只允许字母、数字、下划线、连字符（1–64 字符）。工作台 UI 的读写仍走 DBX 宿主连接，不受自管设备表影响。
+需要用户名/密码认证的设备，在工作台「设备」面板里保存并连接一次（密码仅内存），MCP 之后用 `device_id` 复用同一台设备即可。`device_id` 只允许字母、数字、下划线、连字符（1–64 字符）。
 
 ### 两阶段写入
 
 1. 第一次调用 `write` / `write_many` 只传业务参数（`node_id`+`value`，或 `items:[...]`），返回 `executed:false`、当前值、目标类型与 `preview_token`，**不下发到 PLC**。
 2. 第二次用完全相同的业务参数并附 `preview_token` 才真正写入；令牌 5 分钟有效、一次性，连接身份或任一参数变化即作废。
-3. 写后仍执行服务端状态码判定和回读校验；失败返回 `outcome:"rejected"`。网络中断等**结果未知**的场景不会自动重试，提示先用 `read` 核对。
-4. `write_many` 逐点独立写入：某点被拒绝或结果未知不影响其它点，返回 `results:[{ nodeId, outcome, writeResult }]` 与总体 `outcome`。
+3. 写入后立即回读该点并与写入值比对，`outcome` 只会是 `verified`（回读一致）、`verify_failed`（服务器接受但回读不一致）、`unverified`（回读失败，结果未知）或 `rejected`（服务器返回 Bad）。网络中断等**结果未知**的场景不会自动重试，提示先用 `read` 核对。
+4. `write_many` 逐点独立写入：每点各自回读比对，某点失败不影响其它点，返回 `results:[{ nodeId, outcome, requestedValue, readBack, writeResult }]` 与总体 `verified` / `outcome`。
 
 ### 结果治理
 
@@ -337,13 +341,14 @@ sidecar 给每个会话记录连接身份指纹（host/port/user/secret/trust �
 
 ### 工作台不内嵌 AI 入口
 
-工作台只做浏览、读取与写入，不声明 `host.ai`、不调用 `ai.setRecommendations()`，顶栏也没有「AI 分析」按钮。需要 AI 时直接在 DBX 全局 AI 面板里用自然语言提问，Agent 会通过下面这套 MCP 工具读到同一台设备；工具调用与写入确认都由宿主负责。
+工作台只做浏览、读取与写入：不声明 `host.ai`，顶栏没有 AI 按钮，也不注册推荐问题。需要 AI 时直接在 DBX 全局 AI 面板里用自然语言提问，Agent 会通过上面这套 MCP 工具读到同一台设备；工具调用与写入确认都由宿主负责。
 
 ## 安全：TLS 与凭据
 
 - **默认校验证书**。工作台「设备」面板里的「信任任意服务器证书（不安全）」开关**默认关闭**。关闭时客户端会按 OPC UA 信任库校验服务器证书（链与主机名）；自签证书的设备需显式勾选该开关，或把服务器证书导入信任库。
 - **不再默认信任任何证书**。早期版本硬编码了 `trust_server_certs(true)`，会接受任意服务器证书且端点安全策略由服务器决定（可能协商到明文 `SecurityPolicy#None`），在「用户名 / 密码」认证下凭据可被中间人截获。0.2.0 起已移除该默认行为。
-- **客户端密钥**。客户端会生成自签的应用实例密钥对，但写入位于系统临时目录（`dbx-opcua-sidecar-pki`），**不会写入插件安装目录**，且每次运行重新生成。
+- **客户端密钥**。客户端会生成自签的应用实例密钥对，写入每用户私有目录 `<用户数据目录>/dbx-opcua/pki`（Unix 0700），**不写入插件安装目录，也不再使用共享临时目录**；没有可用的私有目录时直接拒绝启动，而不是把私钥放到别人可读的位置。
+- **设备凭据**。密码只在侧车内存中，不落盘、不进工具参数；`devices.json` 仅含主机/端口/用户名等非敏感字段（Unix 0600）。
 - **网络直连**。连接会直接连到你填写的 `opc.tcp://主机:端口`（默认 4840），无代理 / 中转之外的外部请求。
 - **写入按需下发**。点位区/详情面板改值后，只有点击「写入」按钮才会 `opcua/write`（写后有回读校验）；请确认数值无误再点。改值本身不会自动生效，失焦也不会。
 

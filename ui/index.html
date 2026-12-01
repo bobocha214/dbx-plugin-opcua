@@ -44,7 +44,7 @@
           <label class="df-row"><span>用户名</span>
             <input id="devUser" type="text" placeholder="可选" /></label>
           <label class="df-row"><span>密码</span>
-            <input id="devPass" type="password" placeholder="留空则不修改" /></label>
+            <input id="devPass" type="password" placeholder="仅本次运行，留空不修改" /></label>
           <label class="df-check">
             <input id="devTrust" type="checkbox" />
             <span>信任任意服务器证书（不安全，仅内网）</span>
@@ -111,6 +111,20 @@
   </main>
 
   <div id="toast" class="toast"></div>
+
+  <!-- In-page confirmation. `window.confirm()` does not work in the sandboxed
+       plugin frame (no allow-modals): it returns false without showing anything,
+       which silently turned "delete device" and "discard edits" into no-ops. -->
+  <div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+    <div class="modal-card">
+      <h2 id="modalTitle" class="modal-title">确认</h2>
+      <p id="modalText" class="modal-text"></p>
+      <div class="modal-actions">
+        <button id="modalCancel" class="ghost" type="button">取消</button>
+        <button id="modalOk" type="button">确定</button>
+      </div>
+    </div>
+  </div>
 
   <footer class="footnote">
     写入只在点击 <strong>「写入」按钮</strong> 后才下发（回车等同于点按钮，<code>Esc</code> 取消）；改值不会自动生效。

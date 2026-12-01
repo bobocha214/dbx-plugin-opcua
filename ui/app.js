@@ -86,6 +86,43 @@
     el.title = title || text || "未选择连接";
   }
 
+  /// Promise-based in-page confirmation. Returns false when the dialog cannot be
+  /// shown, so callers never proceed on a missing answer.
+  function askConfirm(title, text, okLabel, danger) {
+    var modal = $("modal");
+    if (!modal) return Promise.resolve(false);
+    return new Promise(function (resolve) {
+      var ok = $("modalOk");
+      var cancel = $("modalCancel");
+      $("modalTitle").textContent = title || "确认";
+      $("modalText").textContent = text || "";
+      ok.textContent = okLabel || "确定";
+      ok.classList.toggle("danger", !!danger);
+      modal.classList.remove("hidden");
+
+      function cleanup() {
+        modal.classList.add("hidden");
+        ok.removeEventListener("click", onOk);
+        cancel.removeEventListener("click", onCancel);
+        modal.removeEventListener("click", onBackdrop);
+        document.removeEventListener("keydown", onKey);
+      }
+      function settle(value) { cleanup(); resolve(value); }
+      function onOk() { settle(true); }
+      function onCancel() { settle(false); }
+      function onBackdrop(ev) { if (ev.target === modal) settle(false); }
+      function onKey(ev) {
+        if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); settle(false); }
+        else if (ev.key === "Enter") { ev.preventDefault(); settle(true); }
+      }
+      ok.addEventListener("click", onOk);
+      cancel.addEventListener("click", onCancel);
+      modal.addEventListener("click", onBackdrop);
+      document.addEventListener("keydown", onKey);
+      ok.focus();
+    });
+  }
+
   function shortId(id) {
     if (!id) return "";
     return id.length > 14 ? id.slice(0, 12) + "…" : id;
@@ -1404,7 +1441,14 @@
     // Unsaved edits belong to the device currently in the form.
     var current = deviceById(state.deviceId);
     if (current && current.id !== dev.id && isFormDirtyFor(current)) {
-      if (!confirm("「" + (current.name || current.id) + "」的修改还没保存，切换设备会丢弃这些修改。继续？")) return;
+      var discard = await askConfirm(
+        "丢弃未保存的修改？",
+        "「" + (current.name || current.id) + "」的修改还没保存，切换到「" +
+          (dev.name || dev.id) + "」会丢弃这些修改。",
+        "丢弃并切换",
+        true
+      );
+      if (!discard) return;
     }
     fillDeviceForm(dev);
     var label = dev.name || dev.id;
@@ -1435,8 +1479,10 @@
     $("devDelete").disabled = !dev;
     $("devDisconnect").disabled = !dev;
     $("devHint").textContent = !dev
-      ? "凭据只保存在本机（混淆存储，非强加密）。"
-      : (dev.hasPassword ? "已保存密码；留空则不修改。" : "尚未保存密码；留空表示无密码。");
+      ? "密码只存在内存中（不落盘）；主机、端口等非敏感字段保存在本机配置目录。"
+      : (dev.hasPassword
+          ? "本次运行已设置密码（只存在内存中，重启后需重填）；留空则不修改。"
+          : "密码只保存在内存中，不会写入磁盘；留空表示匿名。");
     renderDevices();
   }
 
@@ -1580,7 +1626,13 @@
     if (!state.deviceId) return;
     var dev = deviceById(state.deviceId);
     var label = dev ? (dev.name || dev.id) : state.deviceId;
-    if (!confirm("删除设备「" + label + "」？只删除本机保存的配置，不影响服务器。")) return;
+    var okDelete = await askConfirm(
+      "删除设备",
+      "确定删除「" + label + "」？只移除本机保存的配置与当前会话，不影响服务器。",
+      "删除",
+      true
+    );
+    if (!okDelete) return;
     try {
       await invoke("device/remove", { id: state.deviceId });
       state.deviceId = "";

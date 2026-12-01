@@ -7,12 +7,11 @@
 # Rust build artifacts
 backend/target/
 
-# Cargo.lock is intentionally NOT committed: `dbx-plugin package` builds with `--locked`
-# while injecting an (unused, since we don't depend on dbx-plugin-sdk) `[patch]` for
-# dbx-plugin-sdk. A committed lock then makes cargo refuse to build
-# ("cannot update the lock file because --locked was passed"). Without a lock the CLI
-# generates one during its own build, which is stable.
-backend/Cargo.lock
+# Cargo.lock IS committed so CI resolves the same dependency versions on every target.
+# `dbx-plugin package` builds with `--locked` after injecting an (unused) `[patch]` for
+# dbx-plugin-sdk, so the lock must already carry that `[[patch.unused]]` stanza. Plain
+# `cargo build` / `cargo test` silently drops it and rewrites the file — restore it with
+# `git checkout -- backend/Cargo.lock` before packaging.
 
 # Editor
 .vscode/

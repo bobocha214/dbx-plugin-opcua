@@ -159,7 +159,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "write",
-                "description": "向一个标量节点写入值。传 confirm: true 即下发（调用前会先回读当前值，写入后回读校验）。不传 confirm 则只返回预览与当前值，不下发。也可用两阶段：先不传 confirm 拿到 preview_token，再带相同参数与令牌写入；令牌 5 分钟有效且一次性。数组节点不支持。写入结果不确定时禁止自动重试，先用 read 核对。",
+                "description": "向一个标量节点写入值。传 confirm: true 才下发：调用前先读取当前值，写入后立即回读该点并与写入值比对，outcome=verified 才算通过；被服务器拒绝、回读不一致或回读失败都会分别是 rejected / verify_failed / unverified。不传 confirm 只返回预览与当前值，不下发；也可用两阶段 preview_token（5 分钟、一次性）。数组节点不支持。写入结果不确定时禁止自动重试，先用 read 核对。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -190,7 +190,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "write_many",
-                "description": "一次批量写入多个标量点位（最多 100 个）。传 confirm: true 即逐点下发，返回每个点位独立的结果（部分点位被拒绝不影响其它点位）；不传 confirm 只返回逐点预览与当前值。也可用两阶段 preview_token。写入不确定时禁止自动重试，先用 read_many 核对。",
+                "description": "一次批量写入多个标量点位（最多 100 个）。传 confirm: true 才逐点下发：每点写后立即回读并与写入值比对，逐点返回 verified / rejected / verify_failed / unverified（部分点位失败不影响其它点位）。不传 confirm 只返回逐点预览与当前值，不下发；也可用两阶段 preview_token。写入不确定时禁止自动重试，先用 read_many 核对。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -224,7 +224,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "add_device",
-                "description": "在插件自管设备表中新增一个 OPC UA 设备（可不依赖 DBX 宿主）。后续读写工具传 device_id 即可指向它。password 只在本地做混淆存储，不是强加密；请仅在内网可信环境使用。",
+                "description": "在插件自管设备表中新增一个 OPC UA 设备（可不依赖 DBX 宿主），后续读写工具传 device_id 即可指向它。**不接受任何凭据参数**：密码与「信任任意证书」只能由人在工作台「设备」面板里设置。会改变状态，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -232,10 +232,9 @@ pub fn tools() -> Value {
                         "name": { "type": "string", "minLength": 1, "maxLength": 128, "description": "显示名称" },
                         "host": host_prop(),
                         "port": { "type": "integer", "minimum": 1, "maximum": 65535, "default": 4840, "description": "OPC UA 端口，默认 4840" },
-                        "username": { "type": "string", "description": "可选用户名" },
-                        "password": { "type": "string", "description": "可选密码；写入时不会回显" },
-                        "trust_insecure": { "type": "boolean", "default": false, "description": "信任任意服务器证书（不安全），默认 false" },
-                        "description": { "type": "string", "description": "备注" }
+                        "username": { "type": "string", "description": "可选用户名（非敏感）" },
+                        "description": { "type": "string", "description": "备注" },
+                        "confirm": { "type": "boolean", "description": "必须为 true 才真正新增；否则只返回待确认的摘要。" }
                     },
                     "required": ["id", "host"]
                 },
@@ -243,7 +242,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "configure_device",
-                "description": "修改插件自管设备的配置。只更新传入的字段；不传 password 则保留原密码。修改连接参数后旧会话会被丢弃。" ,
+                "description": "修改插件自管设备的非敏感配置（名称/主机/端口/用户名/备注）。**不接受密码或 trust_insecure**。修改连接参数后旧会话会被丢弃。会改变状态，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -252,9 +251,8 @@ pub fn tools() -> Value {
                         "host": host_prop(),
                         "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
                         "username": { "type": "string" },
-                        "password": { "type": "string", "description": "传入则替换密码" },
-                        "trust_insecure": { "type": "boolean" },
-                        "description": { "type": "string" }
+                        "description": { "type": "string" },
+                        "confirm": { "type": "boolean", "description": "必须为 true 才真正修改；否则只返回待确认的摘要。" }
                     },
                     "required": ["id"]
                 },
@@ -268,30 +266,39 @@ pub fn tools() -> Value {
             },
             {
                 "name": "remove_device",
-                "description": "从插件自管设备表删除一个设备，并断开其会话。不影响 DBX 宿主的连接中心。",
+                "description": "从插件自管设备表删除一个设备，断开其会话并解除工作台绑定。不影响 DBX 宿主的连接中心。不可撤销，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "id": id_prop() },
+                    "properties": {
+                        "id": id_prop(),
+                        "confirm": { "type": "boolean", "description": "必须为 true 才真正删除；否则只返回待确认的摘要。" }
+                    },
                     "required": ["id"]
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false }
             },
             {
                 "name": "connect_device",
-                "description": "主动连接一个插件自管设备（读写工具也会按需自动连接）。返回连接状态与服务端信息。",
+                "description": "主动连接一个插件自管设备（读写工具也会按需自动连接），会向 host:port 发起网络连接，必须带 confirm: true。证书校验沿用该设备在工作台里的设置。",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "id": id_prop() },
+                    "properties": {
+                        "id": id_prop(),
+                        "confirm": { "type": "boolean", "description": "必须为 true 才发起连接；否则只返回待确认的摘要。" }
+                    },
                     "required": ["id"]
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": true }
             },
             {
                 "name": "disconnect_device",
-                "description": "断开一个插件自管设备的会话，不删除设备配置。",
+                "description": "断开一个插件自管设备的会话（不删除设备配置，也不清掉内存中的密码）。会改变状态，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
-                    "properties": { "id": id_prop() },
+                    "properties": {
+                        "id": id_prop(),
+                        "confirm": { "type": "boolean", "description": "必须为 true 才断开；否则只返回待确认的摘要。" }
+                    },
                     "required": ["id"]
                 },
                 "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
@@ -607,6 +614,69 @@ fn new_token() -> String {
     )
 }
 
+/// Gate for tools that change local state or open a network connection.
+///
+/// Without `confirm: true` nothing happens: the caller gets a summary of exactly
+/// what would have been done, so the approval step is explicit rather than
+/// implied by calling the tool. Mirrors the write tools, which have always
+/// required a confirmation.
+fn confirm_gate(args: &Value, action: &str, target: Value) -> Option<String> {
+    if args.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
+        return None;
+    }
+    let preview = json!({
+        "executed": false,
+        "requiresConfirmation": true,
+        "action": action,
+        "target": target,
+        "message": format!(
+            "未执行：{} 会改变状态或发起网络连接，需核对 target 后带 confirm: true 重新调用。",
+            action
+        ),
+    });
+    Some(serde_json::to_string_pretty(&preview).unwrap_or_else(|_| preview.to_string()))
+}
+
+fn parse_bool_str(s: &str) -> Option<bool> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// Compare what the server reports after a write with what was requested.
+///
+/// Server-side normalisation makes a literal string comparison useless: writing
+/// "2" to an Int32 reads back as 2, and "0.5" to a Double reads back as 0.5.
+/// Numbers are therefore compared numerically, booleans by truth value, and
+/// everything else after trimming whitespace.
+fn values_match(requested: &str, read_back: &Value) -> bool {
+    let reported = match read_back {
+        Value::String(s) => s.clone(),
+        Value::Null => return false,
+        other => other.to_string(),
+    };
+    let a = requested.trim();
+    let b = reported.trim();
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
+        if x == y {
+            return true;
+        }
+        // Reject NaN/inf pairs explicitly: (NaN - NaN).abs() is NaN, which is
+        // not <= anything, so the epsilon test below already fails closed.
+        let scale = x.abs().max(y.abs()).max(1.0);
+        return (x - y).abs() <= scale * 1e-9;
+    }
+    matches!(
+        (parse_bool_str(a), parse_bool_str(b)),
+        (Some(x), Some(y)) if x == y
+    )
+}
+
 fn take_preview(token: &str) -> Result<WritePreview, String> {
     let mut store = previews().lock().unwrap();
     store.retain(|_, p| p.expires_at > Instant::now());
@@ -673,9 +743,18 @@ fn parse_write_ops(args: &Value) -> Result<Vec<(String, String, String)>, String
     Ok(ops)
 }
 
-/// Run the parsed write operations against the live session and shape the
-/// outcome. Shared by the confirmed single-call path and the two-phase
-/// `preview_token` path so both behave identically.
+/// Run the parsed write operations against the live session, then read each node
+/// back and compare it with the requested value.
+///
+/// A good write status code only means the server *accepted* the write: a PLC can
+/// override it in the next scan, a node can be writable-but-ignored, and a server
+/// can apply a different value. `outcome` therefore reports what verification
+/// actually found:
+///   * `verified`      write accepted and the read-back equals the requested value
+///   * `verify_failed` write accepted but the read-back differs
+///   * `unverified`    write sent (or possibly sent) but the read-back failed
+///   * `rejected`      the server returned a Bad status
+///   * `unknown`       the write call itself errored — never retried automatically
 async fn execute_ops(
     conn_id: &str,
     ops: &[(String, String, String)],
@@ -693,15 +772,48 @@ async fn execute_ops(
         });
         match handle_write(&params, sessions).await {
             Ok(result) => {
-                let succeeded = result.get("success").and_then(Value::as_bool).unwrap_or(false);
-                if !succeeded {
+                let accepted = result.get("success").and_then(Value::as_bool).unwrap_or(false);
+                if !accepted {
                     any_failed = true;
+                    results.push(json!({
+                        "nodeId": node_id,
+                        "outcome": "rejected",
+                        "requestedValue": value,
+                        "writeResult": result,
+                    }));
+                    continue;
                 }
-                results.push(json!({
-                    "nodeId": node_id,
-                    "outcome": if succeeded { "success" } else { "rejected" },
-                    "writeResult": result,
-                }));
+                // Accepted is not applied: read the node back and compare.
+                match handle_read(&json!({ "id": conn_id, "nodeId": node_id }), sessions).await {
+                    Ok(read) => {
+                        let read_back = read.get("value").cloned().unwrap_or(Value::Null);
+                        let matched = values_match(value, &read_back);
+                        if !matched {
+                            any_failed = true;
+                        }
+                        results.push(json!({
+                            "nodeId": node_id,
+                            "outcome": if matched { "verified" } else { "verify_failed" },
+                            "requestedValue": value,
+                            "readBack": read_back,
+                            "readBackDataType": read.get("dataType").cloned().unwrap_or(Value::Null),
+                            "readBackStatus": read.get("status").cloned().unwrap_or(Value::Null),
+                            "writeResult": result,
+                        }));
+                    }
+                    // The write went through but cannot be confirmed: say so instead
+                    // of inheriting the write status as if it were proof.
+                    Err(e) => {
+                        any_failed = true;
+                        results.push(json!({
+                            "nodeId": node_id,
+                            "outcome": "unverified",
+                            "requestedValue": value,
+                            "error": format!("写入已下发，但回读失败，结果未验证：{}", e),
+                            "writeResult": result,
+                        }));
+                    }
+                }
             }
             // The write may or may not have reached the device; never retry blindly.
             Err(e) => {
@@ -709,33 +821,39 @@ async fn execute_ops(
                 results.push(json!({
                     "nodeId": node_id,
                     "outcome": "unknown",
+                    "requestedValue": value,
                     "error": e,
                 }));
             }
         }
     }
+    let verified = !any_failed;
     if batch {
         Ok(json!({
             "executed": true,
-            "outcome": if any_failed { "partial_or_failed" } else { "success" },
+            "verified": verified,
+            "outcome": if verified { "verified" } else { "partial_or_failed" },
             "itemCount": results.len(),
             "results": results,
-            "message": if any_failed {
-                "部分点位写入被拒绝或结果未知；请逐项检查 results，禁止盲目重试。"
+            "message": if verified {
+                "全部点位写入后回读一致。"
             } else {
-                "全部点位写入成功且已回读校验。"
+                "存在未通过验证的点位（被拒绝、回读不一致或回读失败）；请逐项检查 results 的 outcome，禁止盲目重试。"
             }
         }))
     } else {
         let r = &results[0];
         Ok(json!({
             "executed": true,
+            "verified": verified,
             "outcome": r["outcome"],
             "writeResult": r["writeResult"],
-            "message": if any_failed {
-                "写入被服务器拒绝或回读不一致；请检查 writeResult，不要假设写入已生效。"
+            "requestedValue": r["requestedValue"],
+            "readBack": r.get("readBack").cloned().unwrap_or(Value::Null),
+            "message": if verified {
+                "写入已被接受，回读值与写入值一致。"
             } else {
-                "写入成功且已回读校验。"
+                "写入未通过验证（被拒绝、回读不一致或回读失败）；请检查 writeResult 与 readBack，不要假设已生效。"
             }
         }))
     }
@@ -936,22 +1054,56 @@ async fn call_inner(
 
     // Device-management tools never touch a connection — they only mutate/read
     // the local registry. Handle them before any lifecycle requirement.
+    //
+    // Every mutating/connecting tool is confirm-gated, and none of them accepts
+    // credentials: passwords and the "trust any certificate" switch exist only in
+    // the workbench UI, which a human operates directly.
     match tool.as_str() {
         "add_device" => {
+            devices::reject_credentials(&arguments)?;
+            if let Some(gate) = confirm_gate(
+                &arguments,
+                "add_device",
+                json!({
+                    "id": arguments.get("id").cloned().unwrap_or(Value::Null),
+                    "name": arguments.get("name").cloned().unwrap_or(Value::Null),
+                    "host": arguments.get("host").cloned().unwrap_or(Value::Null),
+                    "port": arguments.get("port").cloned().unwrap_or(json!(4840)),
+                    "username": arguments.get("username").cloned().unwrap_or(Value::Null),
+                }),
+            ) {
+                return Ok(gate);
+            }
             let mut guard = devices.lock().unwrap();
             let out = guard.add(&arguments)?;
             return Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
         }
         "configure_device" => {
+            devices::reject_credentials(&arguments)?;
             let id = required_str(&arguments, "id")?;
+            if let Some(gate) = confirm_gate(
+                &arguments,
+                "configure_device",
+                json!({
+                    "id": id,
+                    "name": arguments.get("name").cloned().unwrap_or(Value::Null),
+                    "host": arguments.get("host").cloned().unwrap_or(Value::Null),
+                    "port": arguments.get("port").cloned().unwrap_or(Value::Null),
+                    "username": arguments.get("username").cloned().unwrap_or(Value::Null),
+                }),
+            ) {
+                return Ok(gate);
+            }
             let mut guard = devices.lock().unwrap();
             let out = guard.configure(&arguments)?;
+            drop(guard);
             // Identity changes on reconfigure: drop the cached session so the
             // next call reconnects with the new parameters.
             let key = format!("device:{}", id);
             if let Some(old) = sessions.lock().unwrap().remove(&key) {
                 old._loop_handle.abort();
             }
+            crate::unbind_session_everywhere(&key);
             return Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
         }
         "list_devices" => {
@@ -969,16 +1121,34 @@ async fn call_inner(
         }
         "remove_device" => {
             let id = required_str(&arguments, "id")?;
+            if let Some(gate) = confirm_gate(&arguments, "remove_device", json!({ "id": id })) {
+                return Ok(gate);
+            }
             let mut guard = devices.lock().unwrap();
             let out = guard.remove(&arguments)?;
+            drop(guard);
             let key = format!("device:{}", id);
             if let Some(old) = sessions.lock().unwrap().remove(&key) {
                 old._loop_handle.abort();
             }
+            // A removed device must not leave a workbench connection pointing at
+            // a session nobody owns.
+            crate::unbind_session_everywhere(&key);
             return Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| out.to_string()));
         }
         "connect_device" => {
             let id = required_str(&arguments, "id")?;
+            let endpoint = {
+                let guard = devices.lock().unwrap();
+                guard.endpoint(&id)?
+            };
+            if let Some(gate) = confirm_gate(
+                &arguments,
+                "connect_device",
+                json!({ "id": id, "endpoint": endpoint }),
+            ) {
+                return Ok(gate);
+            }
             let params = {
                 let guard = devices.lock().unwrap();
                 guard.connection_params(&id)?
@@ -996,10 +1166,6 @@ async fn call_inner(
                 }
                 handle_connect(&params, sessions).await?;
             }
-            let endpoint = {
-                let guard = devices.lock().unwrap();
-                guard.endpoint(&id)?
-            };
             return Ok(serde_json::to_string_pretty(&json!({
                 "connected": true,
                 "id": id,
@@ -1010,8 +1176,19 @@ async fn call_inner(
         }
         "disconnect_device" => {
             let id = required_str(&arguments, "id")?;
+            if let Some(gate) = confirm_gate(&arguments, "disconnect_device", json!({ "id": id })) {
+                return Ok(gate);
+            }
             let key = format!("device:{}", id);
-            let removed = sessions.lock().unwrap().remove(&key).is_some();
+            // Dropping the handle would only detach the event loop; abort it.
+            let removed = match sessions.lock().unwrap().remove(&key) {
+                Some(old) => {
+                    old._loop_handle.abort();
+                    true
+                }
+                None => false,
+            };
+            crate::unbind_session_everywhere(&key);
             return Ok(json!({ "id": id, "disconnected": removed }).to_string());
         }
         _ => {}
@@ -1059,8 +1236,9 @@ async fn call_inner(
             Ok(format_many(&res))
         }
         "write" | "write_many" => {
-            if arguments.get("preview_token").is_none() {
-                log_err("MCP write preview requested".to_string());
+            let confirmed = arguments.get("confirm").and_then(Value::as_bool).unwrap_or(false);
+            if !confirmed && arguments.get("preview_token").is_none() {
+                log_err("MCP write preview requested (no confirm): nothing was written".to_string());
             }
             write_tool(&conn_id, &identity, &arguments, sessions).await
         }
@@ -1224,6 +1402,82 @@ mod tests {
         assert_eq!(result["isError"], json!(true));
         let text = result["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("结果已截断"));
+    }
+
+    /// Credentials must not even be *offered* to the model: no property called
+    /// password/secret/trust_insecure may exist on the device tools.
+    #[test]
+    fn device_tools_expose_no_credential_parameters() {
+        let tools = tools();
+        let list = tools["tools"].as_array().unwrap();
+        for name in ["add_device", "configure_device"] {
+            let props = &list
+                .iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("{} missing", name))["inputSchema"]["properties"];
+            for bad in ["password", "secret", "trust_insecure"] {
+                assert!(
+                    props.get(bad).is_none(),
+                    "{} must not expose '{}': {}",
+                    name,
+                    bad,
+                    props
+                );
+            }
+        }
+    }
+
+    /// Every tool that mutates state or opens a connection must be confirm-gated.
+    #[test]
+    fn state_changing_device_tools_require_confirm() {
+        let tools = tools();
+        let list = tools["tools"].as_array().unwrap();
+        for name in [
+            "add_device",
+            "configure_device",
+            "remove_device",
+            "connect_device",
+            "disconnect_device",
+        ] {
+            let props = &list
+                .iter()
+                .find(|t| t["name"] == json!(name))
+                .unwrap_or_else(|| panic!("{} missing", name))["inputSchema"]["properties"];
+            assert!(
+                props.get("confirm").is_some(),
+                "{} must expose a confirm property",
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_gate_blocks_until_confirmed() {
+        let gate = confirm_gate(&json!({ "id": "plc1" }), "remove_device", json!({ "id": "plc1" }));
+        let gate = gate.expect("must gate without confirm");
+        assert!(gate.contains("requiresConfirmation"), "{}", gate);
+        assert!(!gate.contains("executed\": true"), "{}", gate);
+        assert!(confirm_gate(&json!({ "confirm": true }), "remove_device", json!({})).is_none());
+        // A truthy string is not a confirmation.
+        assert!(confirm_gate(&json!({ "confirm": "true" }), "remove_device", json!({})).is_some());
+    }
+
+    #[test]
+    fn read_back_comparison_handles_server_normalisation() {
+        // Int32 written as "2" reads back as the number 2.
+        assert!(values_match("2", &json!(2)));
+        assert!(values_match("2", &json!("2")));
+        // Double keeps its decimals but the value is the same.
+        assert!(values_match("0.5", &json!(0.5)));
+        assert!(values_match("2", &json!(2.0)));
+        // Booleans in any spelling the UI accepts.
+        assert!(values_match("true", &json!(true)));
+        assert!(values_match("1", &json!(true)));
+        // Genuinely different values must not pass as verified.
+        assert!(!values_match("2", &json!(3)));
+        assert!(!values_match("2", &json!(Value::Null)));
+        assert!(!values_match("hello", &json!("world")));
+        assert!(!values_match("true", &json!(false)));
     }
 
     #[test]
