@@ -1,0 +1,57 @@
+name: CI
+
+# Why this workflow exists: the release build is the only thing that ever
+# compiled the `#[cfg(unix)]` code paths, and it only runs after a tag is
+# pushed. v0.3.1 therefore shipped a Release with an empty asset list -- the
+# Windows job succeeded and the four Unix jobs died on an E0599 in
+# backend/src/paths.rs, a file whose broken branch Windows never compiles.
+#
+# Typing `cargo check` on all three host families on every push makes that
+# failure show up on the commit, not on the tag.
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the Rust toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Cache cargo registry and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            backend/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-cargo-
+
+      # `--all-targets` compiles the `#[cfg(test)]` module too, so a broken
+      # Unix-only test is caught here rather than on a release tag.
+      # `--locked` fails on a stale Cargo.lock instead of silently rewriting it.
+      - name: cargo check
+        run: cargo check --all-targets --locked
+
+      - name: cargo test
+        run: cargo test --locked
