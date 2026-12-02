@@ -32,10 +32,34 @@
   },
   "targets": [
     {
+      "target": "darwin-arm64",
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-darwin-arm64.dbxp",
+      "sha256": "d73d067b3575b266950fb89314967e2f6fc11a91f0506f7373f905a40727f049",
+      "size": 2587771
+    },
+    {
+      "target": "darwin-x64",
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-darwin-x64.dbxp",
+      "sha256": "fa6a132ed497a43b49cef3fc55bcedf75255cc17c16736f2319ad9f8c6d79f86",
+      "size": 2725768
+    },
+    {
+      "target": "linux-arm64",
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-linux-arm64.dbxp",
+      "sha256": "5e4b5e7a713ffde2b3752cb620e49df0f9a4a887720ef8aca8b726fc9dd22c9b",
+      "size": 2726271
+    },
+    {
+      "target": "linux-x64",
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-linux-x64.dbxp",
+      "sha256": "c778c4c827b0ed34523f04b5a5acf75a33b456ddef5c645610621452e74a3945",
+      "size": 2854878
+    },
+    {
       "target": "windows-x64",
       "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-windows-x64.dbxp",
-      "sha256": "2424962327da2ad67043c704af94c01042f13ae25e8229c73bc38f879d038a7b",
-      "size": 2894191
+      "sha256": "afdf21d970586a8fac65d4d2126daa43abeeb06b2239ca8429259593c6904b25",
+      "size": 2883141
     }
   ]
 }
