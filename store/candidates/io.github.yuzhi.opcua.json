@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "io.github.yuzhi.opcua",
   "publisher": "yuzhi",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "name": "OPC UA",
   "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. A saved connection is a named workspace: host, port, user name and the trust-any-certificate switch are configured per device inside the workbench. Server certificates are verified by default and the trust switch can only be changed by a human there. Device passwords are never written to disk — they stay in the sidecar process memory for the session, and no MCP tool accepts credential arguments. Writes require confirm: true and are read back and compared before being reported as verified.",
-  "icon": "https://raw.githubusercontent.com/bobocha214/dbx-plugin-opcua/v0.3.1/assets/plugin.svg",
+  "icon": "https://raw.githubusercontent.com/bobocha214/dbx-plugin-opcua/v0.3.2/assets/plugin.svg",
   "tags": [
     "opcua",
     "opc-ua",
@@ -20,10 +20,10 @@
     "host.connections:read",
     "host.workbench"
   ],
-  "source": "https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.3.1",
+  "source": "https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.3.2",
   "homepage": "https://github.com/bobocha214/dbx-plugin-opcua",
   "license": "MIT",
-  "releaseNotes": "v0.3.1 更新说明（含 0.3.0 的全部功能，并修复对 0.3.0 的审阅意见）：\n\n安全修复\n- 设备密码不再落盘：删除了设备表里的 XOR 混淆密码字段，密码只存在侧车进程内存中（由工作台「设备」面板输入），侧车退出即消失。\n- 设备表只保留非敏感字段（id、名称、主机、端口、用户名、信任开关、备注），位于每用户数据目录（Windows %LOCALAPPDATA%\\dbx-opcua，Unix $XDG_DATA_HOME 或 ~/.local/share），Unix 下目录 0700、文件 0600；去掉了 /tmp 兜底，没有私有目录时只留在内存。\n- MCP 的 add_device / configure_device 不再接受 password / secret / trust_insecure 参数（传入直接报错），凭据不经过模型提示词、对话历史或外部 MCP 客户端；「信任任意证书」只能由人在界面开启。\n- OPC UA 客户端证书目录改为每用户私有目录（Unix 0700），不再使用共享临时目录；没有私有目录时拒绝启动。\n- 所有会改变状态或发起连接的工具（add_device / configure_device / remove_device / connect_device / disconnect_device）都必须带 confirm: true，未确认只返回 requiresConfirmation 与目标摘要，不执行任何操作。\n- 写入改为真正的写后回读比对：outcome 为 verified / verify_failed / unverified / rejected / unknown，只有回读一致才报 verified；工具说明与实际行为一致。\n- 断开与删除设备会中止事件循环并解除工作台绑定，不再残留指向已死会话的连接。\n\n功能\n- 连接表单精简为「工作区名称」：主机、端口、用户名、密码与「信任任意服务器证书」按设备在工作台「设备」面板里配置，侧车把设备会话绑定到当前 DBX 连接 id，浏览/读取/写入照旧只传连接 id。\n- 多设备管理：可保存多台设备（多 IP/端口）随时切换，点一下列表里的设备名立即连接并刷新地址空间；切换后清空旧设备点位值并按新设备回读，切走瞬间仍在途的旧读取会被丢弃，避免串值。表单有未保存修改时切换先确认（页内对话框，不依赖 window.confirm）。\n- MCP 工具共 12 个：roots / browse / read / read_many / write / write_many，以及 add_device / configure_device / list_devices / remove_device / connect_device / disconnect_device。全部只声明 read / write 两级，无 full 级；名称前缀 opcua__，外部 MCP 为 dbx_opcua__。\n- 写入：confirm: true 才下发，不传则只返回预览（也支持两阶段 preview_token，5 分钟、一次性）；批量写入 write_many 最多 100 点，逐点独立回读比对。\n- browse 结果最多 200 条并标明是否截断；工具输出 192 KiB 截断并脱敏，preview_token 与 hasPassword 保留。\n- 最低版本 DBX 0.6.60 / Host API ^1.4.0（mcp 贡献点所需）。",
+  "releaseNotes": "v0.3.2 更新说明（含 0.3.1 的安全修复与 0.3.0 的全部功能）：\n\n离线可用性\n- 设备连不上不再挡住工作台：打开工作区（connection/connect）只表示页面可用，服务器是否可达单独在 connected 里报告。PLC 断电、IP 填错、证书不受信时页面照常打开，状态条说明原因并自动弹出「设备」面板，改完端点重新连接即可。0.3.1 遇到这种情况会直接打不开页面。\n- 拨号有 8 秒上限（端点发现加 TCP），不会再长时间卡住宿主；其后的握手仍单独限 10 秒。\n- 「测试连接」仍然如实报错：那一步问的就是能不能通，通不了不能报成功。\n\n构建与分发\n- 修复 Unix 写文件路径缺少 PermissionsExt 导入的问题：该分支只在 Linux/macOS 编译，导致 0.3.1 首次构建时四个 Unix 平台全部失败、Release 没有资产。\n- Cargo.lock 保留打包所需的一条 patch 记录；删掉它会让五个平台在打包步骤全部失败。\n- 新增 CI：每次提交在 ubuntu / windows / macos 上编译整个 crate 跑测试，并检查上述记录存在，编译问题落在提交上而不是发布标签上。\n\n0.3.1 的安全修复一并包含：设备密码不落盘、MCP 不接受任何凭据参数、写入做真正的写后回读比对、状态变更工具需 confirm、证书目录每用户私有 0700。最低 DBX 0.6.60 / Host API ^1.4.0。",
   "localizations": {
     "zh-CN": {
       "name": "OPC UA",
@@ -33,33 +33,33 @@
   "targets": [
     {
       "target": "darwin-arm64",
-      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-darwin-arm64.dbxp",
-      "sha256": "d73d067b3575b266950fb89314967e2f6fc11a91f0506f7373f905a40727f049",
-      "size": 2587771
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.2/io.github.yuzhi.opcua-0.3.2-darwin-arm64.dbxp",
+      "sha256": "cbed3074a979f8bad346eebc01a570f0a5ade7e493dc93f86c5169649b866cf3",
+      "size": 2589351
     },
     {
       "target": "darwin-x64",
-      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-darwin-x64.dbxp",
-      "sha256": "fa6a132ed497a43b49cef3fc55bcedf75255cc17c16736f2319ad9f8c6d79f86",
-      "size": 2725768
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.2/io.github.yuzhi.opcua-0.3.2-darwin-x64.dbxp",
+      "sha256": "a47bc807182ab36a97b307ff1828bd44e08e33f50775c54de6199e6acd346677",
+      "size": 2727859
     },
     {
       "target": "linux-arm64",
-      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-linux-arm64.dbxp",
-      "sha256": "5e4b5e7a713ffde2b3752cb620e49df0f9a4a887720ef8aca8b726fc9dd22c9b",
-      "size": 2726271
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.2/io.github.yuzhi.opcua-0.3.2-linux-arm64.dbxp",
+      "sha256": "c0ebb1158b480eb4eb909fabd1d0fb038995f4c6835247a26be707b48b2b22bc",
+      "size": 2727770
     },
     {
       "target": "linux-x64",
-      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-linux-x64.dbxp",
-      "sha256": "c778c4c827b0ed34523f04b5a5acf75a33b456ddef5c645610621452e74a3945",
-      "size": 2854878
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.2/io.github.yuzhi.opcua-0.3.2-linux-x64.dbxp",
+      "sha256": "c02d471162f6fef7503fe34d78e95131abf4f22b1da406489f35cb77762c444f",
+      "size": 2856778
     },
     {
       "target": "windows-x64",
-      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.1/io.github.yuzhi.opcua-0.3.1-windows-x64.dbxp",
-      "sha256": "afdf21d970586a8fac65d4d2126daa43abeeb06b2239ca8429259593c6904b25",
-      "size": 2883141
+      "url": "https://github.com/bobocha214/dbx-plugin-opcua/releases/download/v0.3.2/io.github.yuzhi.opcua-0.3.2-windows-x64.dbxp",
+      "sha256": "8c9577c982d005e92d584139256dcbbd1ce30c20e9f89b5fdd1790cc817ab5bd",
+      "size": 2884403
     }
   ]
 }
