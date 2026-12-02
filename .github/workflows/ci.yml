@@ -47,6 +47,26 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('backend/Cargo.lock') }}
           restore-keys: ${{ runner.os }}-cargo-
 
+      # `dbx-plugin package` injects `[patch.crates-io] dbx-plugin-sdk = { path =
+      # <CLI sdk-root>/... }` and then builds with `--locked`. For that to be
+      # allowed to leave the lock untouched, `backend/Cargo.lock` must already
+      # carry the matching `[[patch.unused]]` record. A plain `cargo check` /
+      # `cargo test` without the patch prunes the record, and once it is gone the
+      # release build dies on every platform with "cannot update the lock file
+      # ... because --locked was passed". `--locked` accepts both shapes, so this
+      # guard is what actually notices the record disappearing.
+      - name: Cargo.lock still records the packaging patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! grep -q '^\[\[patch.unused\]\]$' Cargo.lock ||
+             ! grep -q 'name = "dbx-plugin-sdk"' Cargo.lock; then
+            echo "backend/Cargo.lock lost its [[patch.unused]] dbx-plugin-sdk record." >&2
+            echo "dbx-plugin package injects that patch and builds with --locked;" >&2
+            echo "without the record the release build fails on all five targets." >&2
+            exit 1
+          fi
+
       # `--all-targets` compiles the `#[cfg(test)]` module too, so a broken
       # Unix-only test is caught here rather than on a release tag.
       # `--locked` fails on a stale Cargo.lock instead of silently rewriting it.
