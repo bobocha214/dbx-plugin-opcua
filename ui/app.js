@@ -227,7 +227,11 @@
     await refreshDevices();
     var hostLive = !!(known && (known.connected || known.isConnected));
     if (!state.deviceActive && state.devices.length === 1 && state.devices[0].host) {
-      await connectDevice(state.devices[0].id);
+      var autoConnected = await connectDevice(state.devices[0].id);
+      // An offline PLC used to end here: a toast, an empty tree, and no obvious
+      // next step. The address that needs fixing lives in the device panel, so
+      // open it instead of making the user hunt for it in the top bar.
+      if (!autoConnected) openDevPanel(true);
     } else if (state.deviceActive) {
       hideTreeHint();
       await loadRoots();

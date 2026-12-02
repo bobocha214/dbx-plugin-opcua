@@ -194,10 +194,21 @@ async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::t
         .client()
         .map_err(|e| format!("Failed to build OPC UA client: {:?}", e))?;
 
-    let (session, event_loop) = client
-        .connect_to_matching_endpoint(url.as_str(), identity_for(conn))
-        .await
-        .map_err(|e| format!("Cannot connect to {}: {}", url, e))?;
+    // Bound the attempt that has no deadline of its own. Everything after this
+    // point already runs under HANDSHAKE_TIMEOUT.
+    let connecting = tokio::time::timeout(
+        CONNECT_DEADLINE,
+        client.connect_to_matching_endpoint(url.as_str(), identity_for(conn)),
+    )
+    .await
+    .map_err(|_| {
+        format!(
+            "Cannot connect to {}: no answer within {}s",
+            url,
+            CONNECT_DEADLINE.as_secs()
+        )
+    })?;
+    let (session, event_loop) = connecting.map_err(|e| format!("Cannot connect to {}: {}", url, e))?;
 
     // `connect_to_matching_endpoint` only *prepares* the session — the actual secure-channel /
     // CreateSession handshake runs inside the event loop, which is spawned just below. Waiting
@@ -224,6 +235,12 @@ async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::t
 
 /// How long a connection may take to complete its handshake.
 const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long endpoint discovery + the TCP connection may take before the sidecar
+/// gives up. Separate from [`HANDSHAKE_TIMEOUT`] because it covers the part that
+/// has no timeout of its own: a firewalled host can keep the connect attempt
+/// (and therefore the host's "open workbench" call) blocked for ~20s.
+const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// Fetch the session for a connection and make sure its transport is usable.
 ///
@@ -653,7 +670,11 @@ async fn handle_connect(params: &Value, sessions: &Sessions) -> Result<Value, St
             "message": "工作区已打开：在工作台「设备」里填写主机/端口并连接。"
         }));
     }
-    let (session, handle) = open_session(&conn).await?;
+    let (session, handle) = match open_session(&conn).await {
+        Ok(pair) => pair,
+        // Deliberately not an error: see `unreachable_workspace`.
+        Err(error) => return Ok(unreachable_workspace(&conn.id, &url, &error)),
+    };
     let identity = connection_identity(&conn);
     sessions.lock().unwrap().insert(
         conn.id.clone(),
@@ -664,6 +685,29 @@ async fn handle_connect(params: &Value, sessions: &Sessions) -> Result<Value, St
         },
     );
     Ok(json!({ "success": true, "connected": true, "id": conn.id, "endpoint": url }))
+}
+
+/// Payload for "the workspace opened, the PLC did not answer".
+///
+/// `connection/connect` is what decides whether the host opens the workbench at
+/// all. Failing it on an unreachable endpoint therefore locked users out of the
+/// exact place that holds the address: an offline PLC meant no page, no device
+/// panel, and no way to correct a typo in the IP. The Modbus plugin reports
+/// reachability in `connected` for the same reason, so this follows that
+/// contract: `success` is about opening the workspace, `connected` is about the
+/// server, and `error` carries the transport detail for the UI.
+fn unreachable_workspace(conn_id: &str, url: &str, error: &str) -> Value {
+    json!({
+        "success": true,
+        "connected": false,
+        "id": conn_id,
+        "endpoint": url,
+        "error": error,
+        "message": format!(
+            "工作区已打开，但 {} 暂时连不上（{}）。点右上角「设备」修改主机/端口后重新连接即可。",
+            url, error
+        )
+    })
 }
 
 async fn handle_disconnect(params: &Value, sessions: &Sessions) -> Result<Value, String> {
@@ -1317,5 +1361,33 @@ mod tests {
         let conn = connection_from(&json!({ "connection": { "id": "ws-empty", "host": "", "port": 0 } }))
             .expect("workspace connection should parse");
         assert!(conn.host.trim().is_empty());
+    }
+
+    /// Regression guard for "the PLC is off, so the workbench never opens".
+    ///
+    /// `connection/connect` gates the page, and the page is where the endpoint
+    /// lives, so an unreachable server must still report success — only
+    /// `connected` goes false, plus an `error` the UI can show.
+    #[test]
+    fn unreachable_endpoint_still_opens_the_workspace() {
+        let payload = unreachable_workspace(
+            "ws-offline",
+            "opc.tcp://10.0.0.9:4840",
+            "Cannot connect to opc.tcp://10.0.0.9:4840: no answer within 8s",
+        );
+        assert_eq!(payload["success"], json!(true));
+        assert_eq!(payload["connected"], json!(false));
+        assert_eq!(payload["id"], json!("ws-offline"));
+        assert_eq!(payload["endpoint"], json!("opc.tcp://10.0.0.9:4840"));
+
+        let error = payload["error"].as_str().unwrap_or_default();
+        assert!(error.contains("no answer"), "transport detail is lost: {error}");
+
+        let message = payload["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("设备"),
+            "the message has to point at the device panel, otherwise the user \
+             still has nowhere to fix the address: {message}"
+        );
     }
 }
