@@ -84,7 +84,7 @@ dist/io.github.yuzhi.opcua-0.3.1-<target>.artifact.json
 | Git 标签、Release 标题、`.dbx-store.json` 的 `releaseNotes` 首行 | `vX.Y.Z` | 面向人的展示名 |
 | 产物文件名（`.dbxp` / `.artifact.json`） | `<plugin-id>-X.Y.Z-<target>.dbxp` | `dbx-plugin` CLI 默认命名，**不要改名**：商店候选 URL 与签名工作流的逐字节校验都按这个名字生成 |
 
-即：包内与产物一律 `0.3.1`，凡是「说给人听」的地方统一 `v0.3.1`。
+即：包内与产物一律 `0.3.2`，凡是「说给人听」的地方统一 `v0.3.2`。
 
 本地安装测试：在 DBX 插件中心开启「允许安装未签名开发包」后安装该 `.dbxp`。
 

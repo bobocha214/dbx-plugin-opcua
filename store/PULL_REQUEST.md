@@ -3,17 +3,41 @@
 | | |
 |---|---|
 | Plugin ID | `io.github.yuzhi.opcua` (existing catalog entry, first published at `0.1.0` by merged PR #323) |
-| Version | `0.3.1` |
+| Version | `0.3.2` |
 | Publisher | `yuzhi` (unchanged — this is a version update, not a new listing or an identity transfer) |
 | License | MIT (`LICENSE` inside the package); statically links MPL-2.0 dependencies — see `THIRD-PARTY` inside the package |
-| Source | https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.3.1 |
-| Release | https://github.com/bobocha214/dbx-plugin-opcua/releases/tag/v0.3.1 |
+| Source | https://github.com/bobocha214/dbx-plugin-opcua/tree/v0.3.2 |
+| Release | https://github.com/bobocha214/dbx-plugin-opcua/releases/tag/v0.3.2 |
 
 `plugins/io.github.yuzhi.opcua.json` and `catalog/` were not edited by hand; the
 only added file is `candidates/io.github.yuzhi.opcua.json`. `verified` is left to
 maintainers.
 
-## What's new in 0.3.1
+## What's new in 0.3.2
+
+- **An unreachable PLC no longer blocks the workbench.** `connection/connect` used to
+  return an error whenever the dial failed, and that call is what decides whether the
+  host opens the page at all — so an offline device, a wrong IP or an untrusted
+  certificate left users with no page and no way to correct the address that lives
+  inside it. It now returns `success: true` with `connected: false`, the transport
+  error and a message pointing at the 设备 panel, matching the contract the Modbus
+  plugin uses. `connection/test` still fails honestly: that call asks "is it
+  reachable", so it must not answer `ok` for a server that does not respond.
+- **Bounded connect attempts.** Endpoint discovery and the TCP connect had no
+  deadline of their own, so a firewalled host could stall the host's open-workbench
+  call for ~20s. They are now capped at 8s; the handshake that follows keeps its
+  own 10s budget.
+- **The device panel opens itself** when the boot-time auto-connect fails, instead of
+  leaving a toast and an empty tree.
+- **Build fixes** from the 0.3.1 follow-up: the `#[cfg(unix)]` write path was missing
+  a `PermissionsExt` import (E0599 on every Unix target — Windows never compiles that
+  branch, which is why only `windows-x64` produced an artifact on the first v0.3.1
+  attempt), and `backend/Cargo.lock` must keep its `[[patch.unused]] dbx-plugin-sdk`
+  record because the packaging CLI injects that patch and builds with `--locked`.
+  CI now compiles the crate with `cargo check --all-targets --locked` on ubuntu,
+  windows and macos for every push, and fails if that lock record disappears.
+
+## What shipped in 0.3.1 (included)
 
 - **A saved connection is a named workspace.** The create-connection form asks for
   a name only; host, port, user name and the certificate switch live in a 设备 panel
@@ -119,7 +143,7 @@ Rust sidecar (`bin/<target>/dbx-plugin-opcua`), one binary per platform, built f
 
 ## Build provenance
 
-Candidates are the unsigned `.dbxp` assets attached to release `v0.3.1`, built by
+Candidates are the unsigned `.dbxp` assets attached to release `v0.3.2`, built by
 `t8y2/dbx/.github/workflows/plugin-release-reusable.yml` on one native runner per
 target — five targets: `linux-x64`, `linux-arm64`, `windows-x64`, `darwin-x64`,
 `darwin-arm64`. SHA-256 and size are pinned to the bytes the release workflow uploaded;
