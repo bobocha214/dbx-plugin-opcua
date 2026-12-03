@@ -4,7 +4,7 @@
   "publisher": "yuzhi",
   "version": "0.3.3",
   "name": "OPC UA",
-  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. A saved connection is a named workspace: host, port, user name and the trust-any-certificate switch are configured per device inside the workbench. Server certificates are verified by default and the trust switch can only be changed by a human there. Device passwords are never written to disk — they stay in the sidecar process memory for the session, and no MCP tool accepts credential arguments. Writes require confirm: true and are read back and compared before being reported as verified.",
+  "description": "Browse the OPC UA address space of PLCs and servers, then read and write node values. A saved connection is a named workspace: host, port, user name and the trust-any-certificate switch are configured per device inside the workbench. Server certificates are verified by default and the trust switch can only be changed by a human there. Device passwords are never written to disk — they stay in the sidecar process memory for the session, and no MCP tool accepts password, secret or trust_insecure (the user name is a plain identifier and may be passed). Writes require confirm: true and are read back and compared before being reported as verified.",
   "icon": "https://raw.githubusercontent.com/bobocha214/dbx-plugin-opcua/v0.3.3/assets/plugin.svg",
   "tags": [
     "opcua",
@@ -27,7 +27,7 @@
   "localizations": {
     "zh-CN": {
       "name": "OPC UA",
-      "description": "浏览 PLC 和 OPC UA 服务器的地址空间，按数据类型读取与写入节点值。新建连接只填工作区名称，主机/端口/凭据按设备在工作台「设备」面板里配置；默认校验证书，信任任意证书只能由人在界面开启。设备密码不落盘（仅侧车内存），MCP 工具不接受任何凭据参数；写入需 confirm，并在写后回读比对才报 verified。"
+      "description": "浏览 PLC 和 OPC UA 服务器的地址空间，按数据类型读取与写入节点值。新建连接只填工作区名称，主机/端口/凭据按设备在工作台「设备」面板里配置；默认校验证书，信任任意证书只能由人在界面开启。设备密码不落盘（仅侧车内存），MCP 工具不接受 password / secret / trust_insecure（username 是明文标识，可以传）；写入需 confirm，并在写后回读比对才报 verified。"
     }
   },
   "targets": [
