@@ -78,6 +78,17 @@ impl DeviceConfig {
         }
         v
     }
+
+    /// Everything that decides *where* a credential would be sent, plus the
+    /// identity that would be sent with it. Used to detect a retarget.
+    fn target(&self) -> (String, u16, String, bool) {
+        (
+            self.host.clone(),
+            self.port,
+            self.username.clone().unwrap_or_default(),
+            self.trust_insecure,
+        )
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -255,11 +266,12 @@ impl DeviceRegistry {
 
     pub fn configure(&mut self, args: &Value) -> Result<Value, String> {
         let id = read_str(args, "id").ok_or_else(|| "缺少设备参数：id".to_string())?;
-        let has_password = self.has_password(&id);
+        let had_password = self.has_password(&id);
         let cfg = self
             .devices
             .get_mut(&id)
             .ok_or_else(|| format!("设备 '{}' 不存在", id))?;
+        let before = cfg.target();
 
         if let Some(v) = read_str(args, "name") {
             cfg.name = v;
@@ -279,7 +291,22 @@ impl DeviceRegistry {
         if args.get("description").is_some() {
             cfg.description = read_str(args, "description").unwrap_or_default();
         }
-        let out = cfg.public(has_password);
+        // Retargeting a device must not carry its password along. `configure_device`
+        // is reachable from MCP, where `confirm: true` is supplied by the caller
+        // itself: pointing an existing device at 127.0.0.1:2 and then connecting
+        // would mail the password (still held in memory, `hasPassword: true`) to
+        // whoever listens there. Any change to where or as whom we authenticate
+        // therefore drops the secret and requires a human to type it again.
+        let retargeted = cfg.target() != before;
+        let mut out = cfg.public(had_password);
+        if retargeted && had_password {
+            self.passwords.remove(&id);
+            out["hasPassword"] = json!(false);
+            out["passwordCleared"] = json!(true);
+            out["message"] = json!(
+                "连接目标（主机/端口/用户名/证书信任）已变更，内存中的密码已清除：请在工作台「设备」面板重新输入密码后再连接。"
+            );
+        }
         self.save()?;
         Ok(out)
     }
@@ -295,20 +322,44 @@ impl DeviceRegistry {
     }
 
     /// Store a password for this process only. Returns whether one is now held.
+    ///
+    /// The value is stored byte for byte: trimming it silently rewrote passwords
+    /// that legitimately end (or start) with a space, and the operator had no way
+    /// to see that the secret being sent was not the one they typed. An empty
+    /// string is the "forget it" signal the workbench form sends when the field is
+    /// left blank.
     pub fn set_password(&mut self, id: &str, password: Option<&str>) -> Result<bool, String> {
         if !self.devices.contains_key(id) {
             return Err(format!("设备 '{}' 不存在", id));
         }
-        match password.map(str::trim).filter(|p| !p.is_empty()) {
-            Some(p) => {
+        match password {
+            Some(p) if !p.is_empty() => {
                 self.passwords.insert(id.to_string(), p.to_string());
                 Ok(true)
             }
-            // An empty value clears the in-memory password (no disk state to touch).
-            None => {
+            // No password (or an explicitly empty one) clears the in-memory secret
+            // (no disk state to touch).
+            _ => {
                 self.passwords.remove(id);
                 Ok(false)
             }
+        }
+    }
+
+    /// True when the device authenticates as a user but this process holds no
+    /// password for it — typically right after a retarget cleared it. Callers use
+    /// this to say *why* a connect is about to fail instead of surfacing a bare
+    /// `BadUserAccessDenied` from the server.
+    pub fn awaits_password(&self, id: &str) -> bool {
+        match self.get(id) {
+            Some(d) => {
+                d.username
+                    .as_deref()
+                    .map(|u| !u.is_empty())
+                    .unwrap_or(false)
+                    && !self.has_password(id)
+            }
+            None => false,
         }
     }
 
@@ -324,11 +375,13 @@ impl DeviceRegistry {
                 .unwrap_or("")
                 .cmp(b["id"].as_str().unwrap_or(""))
         });
+        // No `path` / `persisted` here on purpose: `list()` also feeds the MCP
+        // `list_devices` tool, and an absolute path under the user's profile is
+        // information about this machine, not about the PLC. Nothing in the UI
+        // reads those keys either.
         json!({
             "devices": list,
             "count": list.len(),
-            "path": self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
-            "persisted": self.path.is_some(),
         })
     }
 
@@ -444,5 +497,94 @@ mod tests {
         // Removing the device also drops its credential.
         reg.remove(&json!({ "id": "plc1" })).unwrap();
         assert!(!reg.passwords.contains_key("plc1"));
+    }
+
+    fn reg_with_password() -> DeviceRegistry {
+        let mut reg = DeviceRegistry {
+            devices: HashMap::new(),
+            passwords: HashMap::new(),
+            path: None,
+        };
+        reg.add(&json!({ "id": "plc1", "host": "10.0.0.1", "username": "opc" }))
+            .unwrap();
+        reg.set_password("plc1", Some("s3cret")).unwrap();
+        reg
+    }
+
+    /// Regression guard: MCP `configure_device` can retarget a device, and the
+    /// password used to travel with it to the new host. Any change to where (or as
+    /// whom) we authenticate must drop the in-memory secret.
+    #[test]
+    fn retargeting_a_device_drops_the_memory_password() {
+        // Clearing the username switches the device to anonymous auth, so it no
+        // longer waits for a password; every other change still authenticates as a
+        // user and therefore has to ask for one again.
+        for (change, awaits) in [
+            (json!({ "host": "127.0.0.1", "port": 2 }), true),
+            (json!({ "port": 4841 }), true),
+            (json!({ "username": "attacker" }), true),
+            (json!({ "username": "" }), false),
+            (json!({ "trust_insecure": true }), true),
+        ] {
+            let mut reg = reg_with_password();
+            let mut args = json!({ "id": "plc1" });
+            for (k, v) in change.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            let out = reg.configure(&args).unwrap();
+            assert_eq!(out["hasPassword"], json!(false), "change {change} kept the password");
+            assert_eq!(out["passwordCleared"], json!(true), "change {change} was not reported");
+            // The parameter builder must not emit a credential any more.
+            let params = reg.connection_params("plc1").unwrap();
+            assert!(params.get("password").is_none(), "change {change} still injects a password");
+            assert!(params.get("secret").is_none(), "change {change} still injects a secret");
+            assert_eq!(
+                reg.awaits_password("plc1"),
+                awaits,
+                "change {change} password hint mismatch"
+            );
+        }
+    }
+
+    /// Editing only the label must not throw away a working credential.
+    #[test]
+    fn renaming_a_device_keeps_the_memory_password() {
+        let mut reg = reg_with_password();
+        let out = reg
+            .configure(&json!({ "id": "plc1", "name": "Line 2 press", "description": "x" }))
+            .unwrap();
+        assert_eq!(out["hasPassword"], json!(true));
+        assert_eq!(reg.connection_params("plc1").unwrap()["password"], json!("s3cret"));
+        assert!(!reg.awaits_password("plc1"));
+    }
+
+    /// Passwords are stored exactly as typed: trimming silently rewrote secrets
+    /// that contain leading/trailing spaces.
+    #[test]
+    fn password_is_not_trimmed() {
+        let mut reg = DeviceRegistry {
+            devices: HashMap::new(),
+            passwords: HashMap::new(),
+            path: None,
+        };
+        reg.add(&json!({ "id": "plc1", "host": "10.0.0.1", "username": "opc" }))
+            .unwrap();
+        assert!(reg.set_password("plc1", Some("  pass word  ")).unwrap());
+        assert_eq!(
+            reg.connection_params("plc1").unwrap()["password"],
+            json!("  pass word  ")
+        );
+        // Empty still means "no password".
+        assert!(!reg.set_password("plc1", Some("")).unwrap());
+        assert!(!reg.has_password("plc1"));
+    }
+
+    /// `list()` feeds the MCP tool, so it must not describe this machine.
+    #[test]
+    fn list_does_not_expose_local_paths() {
+        let reg = reg_with_password();
+        let out = reg.list();
+        assert!(out.get("path").is_none(), "list() leaked the registry path: {out}");
+        assert!(out.get("persisted").is_none(), "list() leaked persistence state: {out}");
     }
 }

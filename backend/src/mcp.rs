@@ -224,7 +224,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "add_device",
-                "description": "在插件自管设备表中新增一个 OPC UA 设备（可不依赖 DBX 宿主），后续读写工具传 device_id 即可指向它。**不接受任何凭据参数**：密码与「信任任意证书」只能由人在工作台「设备」面板里设置。会改变状态，必须带 confirm: true。",
+                "description": "在插件自管设备表中新增一个 OPC UA 设备（可不依赖 DBX 宿主），后续读写工具传 device_id 即可指向它。**不接受 password / secret / trust_insecure 参数**：密码与「信任任意证书」只能由人在工作台「设备」面板里设置（username 是明文用户名，可以传）。会改变状态，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -242,7 +242,7 @@ pub fn tools() -> Value {
             },
             {
                 "name": "configure_device",
-                "description": "修改插件自管设备的非敏感配置（名称/主机/端口/用户名/备注）。**不接受密码或 trust_insecure**。修改连接参数后旧会话会被丢弃。会改变状态，必须带 confirm: true。",
+                "description": "修改插件自管设备的非敏感配置（名称/主机/端口/用户名/备注）。**不接受 password 或 trust_insecure**。改动主机/端口/用户名会清除内存中的密码（避免把凭据带到新目标），必须由人在工作台「设备」面板重新输入；修改连接参数后旧会话会被丢弃。会改变状态，必须带 confirm: true。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -495,7 +495,8 @@ async fn ensure_session(lifecycle: &Value, sessions: &Sessions) -> Result<String
             old._loop_handle.abort();
         }
     }
-    handle_connect(lifecycle, sessions).await?;
+    let result = handle_connect(lifecycle, sessions).await?;
+    crate::checked_connect_result(&result)?;
     Ok(conn.id)
 }
 
@@ -538,7 +539,11 @@ async fn resolve_target(
                 old._loop_handle.abort();
             }
         }
-        handle_connect(&params, sessions).await?;
+        // `handle_connect` stays Ok for an unreachable endpoint, so without this
+        // check every read/write tool would then fail with a confusing "not
+        // connected" instead of telling the caller the PLC did not answer.
+        let result = handle_connect(&params, sessions).await?;
+        crate::checked_connect_result(&result)?;
         Ok((conn_id, identity))
     } else {
         // The host injects the bound connection id as `connectionId`. Reuse a
@@ -645,13 +650,70 @@ fn parse_bool_str(s: &str) -> Option<bool> {
     }
 }
 
+/// Data types whose values are exact: comparing them through `f64` loses
+/// precision above 2^53 and would report a failed write as verified
+/// (9007199254740993 and 9007199254740992 both become 9007199254740992.0).
+const EXACT_INT_TYPES: [&str; 8] = [
+    "SByte", "Byte", "Int16", "UInt16", "Int32", "UInt32", "Int64", "UInt64",
+];
+
+/// Float is 32-bit: `f32` precision (~7 significant digits) is the correct
+/// yardstick, so a decimal that rounds to the same `f32` counts as a match.
+const FLOAT_REL_EPS: f64 = 1e-6;
+/// Double is 64-bit. The tolerance only has to absorb decimal formatting
+/// differences (a few ULP), not real changes: `0.3000000001` vs `0.3` must fail.
+const DOUBLE_REL_EPS: f64 = 1e-12;
+
+/// Canonical (case-insensitive) name of a data type we know how to compare.
+fn canonical_type(raw: &str) -> &str {
+    let t = raw.trim();
+    for name in WRITABLE_TYPES.iter() {
+        if t.eq_ignore_ascii_case(name) {
+            return name;
+        }
+    }
+    "Auto"
+}
+
+/// Parse an integer without going through `f64`. Only an optional sign followed
+/// by digits is accepted — a decimal point means this is not an exact integer
+/// spelling, and guessing would defeat the point of the check.
+fn parse_exact_int(raw: &str) -> Option<i128> {
+    let t = raw.trim();
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<i128>().ok()
+}
+
+fn float_close(x: f64, y: f64, rel_eps: f64) -> bool {
+    if x == y {
+        return true; // also covers equal infinities
+    }
+    // NaN never matches, and ±inf against a finite value is a real difference.
+    if !x.is_finite() || !y.is_finite() {
+        return false;
+    }
+    let scale = x.abs().max(y.abs()).max(1.0);
+    (x - y).abs() <= scale * rel_eps
+}
+
 /// Compare what the server reports after a write with what was requested.
 ///
 /// Server-side normalisation makes a literal string comparison useless: writing
 /// "2" to an Int32 reads back as 2, and "0.5" to a Double reads back as 0.5.
-/// Numbers are therefore compared numerically, booleans by truth value, and
-/// everything else after trimming whitespace.
-fn values_match(requested: &str, read_back: &Value) -> bool {
+/// The comparison therefore depends on the data type the *server* reported:
+///
+///   * integers are compared exactly (through `i128`, never `f64`);
+///   * Float/Double are compared in their own precision with a stated tolerance;
+///   * booleans by truth value, everything else after trimming whitespace.
+///
+/// `data_type` must be the concrete type of the node (the read-back `dataType`,
+/// or the type the write was resolved to). An unknown/abstract type falls back to
+/// an exact comparison on purpose: a numeric guess could hide a real mismatch,
+/// and reporting `verify_failed` is the safe direction for a PLC write.
+fn values_match(requested: &str, read_back: &Value, data_type: &str) -> bool {
     let reported = match read_back {
         Value::String(s) => s.clone(),
         Value::Null => return false,
@@ -662,19 +724,45 @@ fn values_match(requested: &str, read_back: &Value) -> bool {
     if a.eq_ignore_ascii_case(b) {
         return true;
     }
-    if let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
-        if x == y {
-            return true;
+    match canonical_type(data_type) {
+        ty if EXACT_INT_TYPES.contains(&ty) => {
+            matches!(
+                (parse_exact_int(a), parse_exact_int(b)),
+                (Some(x), Some(y)) if x == y
+            )
         }
-        // Reject NaN/inf pairs explicitly: (NaN - NaN).abs() is NaN, which is
-        // not <= anything, so the epsilon test below already fails closed.
-        let scale = x.abs().max(y.abs()).max(1.0);
-        return (x - y).abs() <= scale * 1e-9;
+        "Float" => match (a.parse::<f32>(), b.parse::<f32>()) {
+            (Ok(x), Ok(y)) => x == y || float_close(x as f64, y as f64, FLOAT_REL_EPS),
+            _ => false,
+        },
+        "Double" => match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(x), Ok(y)) => float_close(x, y, DOUBLE_REL_EPS),
+            _ => false,
+        },
+        "Boolean" => matches!(
+            (parse_bool_str(a), parse_bool_str(b)),
+            (Some(x), Some(y)) if x == y
+        ),
+        // Unknown type: exact integer equality only.
+        _ => matches!(
+            (parse_exact_int(a), parse_exact_int(b)),
+            (Some(x), Some(y)) if x == y
+        ),
     }
-    matches!(
-        (parse_bool_str(a), parse_bool_str(b)),
-        (Some(x), Some(y)) if x == y
-    )
+}
+
+/// Concrete data type to verify a write against: the read-back type is what the
+/// server actually stores, then the type `handle_write` resolved the value to,
+/// and only then whatever the caller asked for.
+fn verify_type<'a>(read: &'a Value, write_result: &'a Value, requested: &'a str) -> &'a str {
+    let concrete = |v: Option<&'a Value>| -> Option<&'a str> {
+        v.and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.starts_with('<'))
+    };
+    concrete(read.get("dataType"))
+        .or_else(|| concrete(write_result.get("dataType")))
+        .unwrap_or(requested)
 }
 
 fn take_preview(token: &str) -> Result<WritePreview, String> {
@@ -787,7 +875,10 @@ async fn execute_ops(
                 match handle_read(&json!({ "id": conn_id, "nodeId": node_id }), sessions).await {
                     Ok(read) => {
                         let read_back = read.get("value").cloned().unwrap_or(Value::Null);
-                        let matched = values_match(value, &read_back);
+                        // Compare in the type the server actually reports, so an
+                        // Int64 is not silently squeezed through f64.
+                        let effective = verify_type(&read, &result, data_type);
+                        let matched = values_match(value, &read_back, effective);
                         if !matched {
                             any_failed = true;
                         }
@@ -797,6 +888,7 @@ async fn execute_ops(
                             "requestedValue": value,
                             "readBack": read_back,
                             "readBackDataType": read.get("dataType").cloned().unwrap_or(Value::Null),
+                            "comparedAs": effective,
                             "readBackStatus": read.get("status").cloned().unwrap_or(Value::Null),
                             "writeResult": result,
                         }));
@@ -1160,19 +1252,49 @@ async fn call_inner(
                 let guard = sessions.lock().unwrap();
                 guard.get(&conn_id).map(|s| s.identity == identity).unwrap_or(false)
             };
-            if !reuse {
-                if let Some(old) = sessions.lock().unwrap().remove(&conn_id) {
-                    old._loop_handle.abort();
-                }
-                handle_connect(&params, sessions).await?;
+            if reuse {
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "connected": true,
+                    "id": id,
+                    "sessionId": conn_id,
+                    "endpoint": endpoint,
+                    "reused": true
+                }))
+                .unwrap_or_else(|_| id.clone()));
             }
-            return Ok(serde_json::to_string_pretty(&json!({
+            if let Some(old) = sessions.lock().unwrap().remove(&conn_id) {
+                old._loop_handle.abort();
+            }
+            // `handle_connect` returns Ok even when the endpoint is unreachable
+            // (the workbench still has to open), so `connected` — not the Ok/Err
+            // discriminant — is what this tool must report.
+            let result = handle_connect(&params, sessions).await?;
+            if let Err(e) = crate::checked_connect_result(&result) {
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "connected": false,
+                    "id": id,
+                    "sessionId": conn_id,
+                    "endpoint": endpoint,
+                    "error": e,
+                    "message": "连接失败：目标未响应或拒绝连接。设备配置已保存，可用 list_devices 查看状态。"
+                }))
+                .unwrap_or_else(|_| id.clone()));
+            }
+            let mut out = json!({
                 "connected": true,
                 "id": id,
                 "sessionId": conn_id,
                 "endpoint": endpoint
-            }))
-            .unwrap_or_else(|_| id.clone()));
+            });
+            {
+                let guard = devices.lock().unwrap();
+                if guard.awaits_password(&id) {
+                    out["warning"] = json!(
+                        "该设备使用用户名认证，但本次运行没有可用密码（改过主机/端口/用户名后会清除）：请在工作台「设备」面板重新输入密码。"
+                    );
+                }
+            }
+            return Ok(serde_json::to_string_pretty(&out).unwrap_or_else(|_| id.clone()));
         }
         "disconnect_device" => {
             let id = required_str(&arguments, "id")?;
@@ -1465,19 +1587,84 @@ mod tests {
     #[test]
     fn read_back_comparison_handles_server_normalisation() {
         // Int32 written as "2" reads back as the number 2.
-        assert!(values_match("2", &json!(2)));
-        assert!(values_match("2", &json!("2")));
+        assert!(values_match("2", &json!(2), "Int32"));
+        assert!(values_match("2", &json!("2"), "UInt16"));
         // Double keeps its decimals but the value is the same.
-        assert!(values_match("0.5", &json!(0.5)));
-        assert!(values_match("2", &json!(2.0)));
+        assert!(values_match("0.5", &json!(0.5), "Double"));
+        assert!(values_match("2", &json!(2.0), "Double"));
         // Booleans in any spelling the UI accepts.
-        assert!(values_match("true", &json!(true)));
-        assert!(values_match("1", &json!(true)));
+        assert!(values_match("true", &json!(true), "Boolean"));
+        assert!(values_match("1", &json!(true), "Boolean"));
         // Genuinely different values must not pass as verified.
-        assert!(!values_match("2", &json!(3)));
-        assert!(!values_match("2", &json!(Value::Null)));
-        assert!(!values_match("hello", &json!("world")));
-        assert!(!values_match("true", &json!(false)));
+        assert!(!values_match("2", &json!(3), "Int32"));
+        assert!(!values_match("2", &json!(Value::Null), "Int32"));
+        assert!(!values_match("hello", &json!("world"), "String"));
+        assert!(!values_match("true", &json!(false), "Boolean"));
+    }
+
+    /// 64-bit integers do not survive an `f64` round trip: 9007199254740993 and
+    /// 9007199254740992 are the same f64, so an epsilon comparison reported a
+    /// failed write as `verified`.
+    #[test]
+    fn integer_verification_is_exact_for_64_bit_types() {
+        assert!(!values_match(
+            "9007199254740993",
+            &json!(9007199254740992i64),
+            "Int64"
+        ));
+        assert!(values_match(
+            "9007199254740993",
+            &json!(9007199254740993i64),
+            "Int64"
+        ));
+        assert!(values_match("18446744073709551615", &json!(u64::MAX), "UInt64"));
+        assert!(!values_match("18446744073709551615", &json!(u64::MAX - 1), "UInt64"));
+        assert!(!values_match("-9223372036854775808", &json!(i64::MAX), "Int64"));
+        // A float spelling of an integer node is not an equal value: the server
+        // reported a number, and "2.0" -> Int32 is not what the caller asked for.
+        assert!(!values_match("2.0", &json!(2), "Int32"));
+        // Same digits, different sign/notation still compare exactly.
+        assert!(values_match("+2", &json!(2), "Int32"));
+        assert!(values_match(" 2 ", &json!(2), "Int32"));
+    }
+
+    /// Float/Double use their own precision, with a tolerance tight enough that a
+    /// deliberately different value is caught.
+    #[test]
+    fn float_verification_tolerance_follows_the_data_type() {
+        // A Double changed in the 10th decimal is a real difference.
+        assert!(!values_match("0.3000000001", &json!(0.3), "Double"));
+        // Formatting noise around the same Double is not.
+        assert!(values_match("0.3", &json!(0.30000000000000004f64), "Double"));
+        assert!(values_match("1e-3", &json!(0.001), "Double"));
+        // The same decimal on a Float node rounds to the same f32, so it matches.
+        assert!(values_match("0.3000000001", &json!(0.3f32), "Float"));
+        // Float does not get the Double tolerance: 0.3 vs 0.31 stays a mismatch.
+        assert!(!values_match("0.31", &json!(0.3f32), "Float"));
+        assert!(!values_match("NaN", &json!(0.0), "Double"));
+    }
+
+    /// The type used for verification is the one the server reports, so an
+    /// `Auto` write to an Int64 node is not compared as a float.
+    #[test]
+    fn verify_type_prefers_the_server_reported_type() {
+        let read = json!({ "dataType": "Int64", "value": 1 });
+        let write = json!({ "dataType": "Int64" });
+        assert_eq!(verify_type(&read, &write, "Auto"), "Int64");
+        // An unreadable read-back falls through to the write result, then to the
+        // caller's type.
+        assert_eq!(
+            verify_type(&json!({ "dataType": "<unsupported>" }), &write, "Auto"),
+            "Int64"
+        );
+        assert_eq!(
+            verify_type(&json!({}), &json!({}), "Double"),
+            "Double"
+        );
+        assert_eq!(
+            verify_type(&json!({ "dataType": "<null>" }), &json!({}), "Auto"),
+            "Auto"
+        );
     }
 
     #[test]

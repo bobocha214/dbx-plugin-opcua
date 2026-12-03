@@ -104,6 +104,52 @@ pub fn write_private(path: &std::path::Path, data: &str) -> std::io::Result<()> 
     }
 }
 
+/// Tighten an existing tree to owner-only: directories 0700, files 0600.
+///
+/// [`ensure_private_dir`] only covers directories we create. The OPC UA client
+/// library writes its own application key pair, and it does so with a plain file
+/// write, i.e. with the process umask (0644 on a default Linux). The 0700 parent
+/// directory was therefore the *only* thing keeping the private key away from
+/// other accounts — one `chmod` or one move of that directory and the key is
+/// readable. This walks the tree and drops the group/other bits.
+///
+/// Symlinks are skipped: `set_permissions` follows them, so a link inside the
+/// tree could otherwise be used to chmod a file outside it.
+pub fn tighten_private_tree(root: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fn walk(dir: &std::path::Path) -> std::io::Result<()> {
+            for entry in fs::read_dir(dir)? {
+                let entry = entry?;
+                let file_type = entry.file_type()?;
+                let path = entry.path();
+                if file_type.is_symlink() {
+                    continue;
+                }
+                if file_type.is_dir() {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+                    walk(&path)?;
+                } else if file_type.is_file() {
+                    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+                }
+            }
+            Ok(())
+        }
+
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        walk(root)
+    }
+    #[cfg(not(unix))]
+    {
+        // Windows ACLs are inherited from the 0700-equivalent user profile
+        // directory; there is no POSIX mode bit to tighten here.
+        let _ = root;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -140,6 +186,42 @@ mod tests {
             assert_eq!(mode, 0o600, "file mode should be 0600, got {:o}", mode);
             let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
             assert_eq!(dir_mode, 0o700, "dir mode should be 0700, got {:o}", dir_mode);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Regression guard: the OPC UA client writes its own key pair with a plain
+    /// file write (0644 under a default umask), so the tree has to be tightened
+    /// after the library created it.
+    #[test]
+    fn private_tree_is_tightened() {
+        let Some(dir) = user_dir("dbx-opcua-test") else {
+            return;
+        };
+        let dir = dir.join("tree-test");
+        ensure_private_dir(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let nested = dir.join("private");
+            fs::create_dir_all(&nested).unwrap();
+            // Simulate what the crypto library leaves behind.
+            fs::set_permissions(&nested, fs::Permissions::from_mode(0o755)).unwrap();
+            let key = nested.join("client.pkey.der");
+            fs::write(&key, b"secret").unwrap();
+            fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+
+            tighten_private_tree(&dir).unwrap();
+
+            let key_mode = fs::metadata(&key).unwrap().permissions().mode() & 0o777;
+            assert_eq!(key_mode, 0o600, "private key mode should be 0600, got {key_mode:o}");
+            let nested_mode = fs::metadata(&nested).unwrap().permissions().mode() & 0o777;
+            assert_eq!(nested_mode, 0o700, "subdirectory mode should be 0700, got {nested_mode:o}");
+        }
+        #[cfg(not(unix))]
+        {
+            // Nothing to assert on Windows beyond "does not fail".
+            tighten_private_tree(&dir).unwrap();
         }
         let _ = fs::remove_dir_all(&dir);
     }

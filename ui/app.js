@@ -1486,7 +1486,9 @@
       ? "密码只存在内存中（不落盘）；主机、端口等非敏感字段保存在本机配置目录。"
       : (dev.hasPassword
           ? "本次运行已设置密码（只存在内存中，重启后需重填）；留空则不修改。"
-          : "密码只保存在内存中，不会写入磁盘；留空表示匿名。");
+          : (dev.username
+              ? "本次运行没有可用密码：设备用用户名认证，改过主机/端口/用户名后原密码会被清除，请重新输入。"
+              : "密码只保存在内存中，不会写入磁盘；留空表示匿名。"));
     renderDevices();
   }
 
@@ -1598,8 +1600,9 @@
     // An empty password box means "keep the stored password"; sending "" would
     // deliberately clear it.
     if (form.password) payload.password = form.password;
+    var saved = null;
     try {
-      await invoke(exists ? "device/configure" : "device/add", payload);
+      saved = unwrap(await invoke(exists ? "device/configure" : "device/add", payload)) || {};
     } catch (e) {
       toast("保存失败：" + msg(e), true);
       return;
@@ -1607,6 +1610,16 @@
     state.deviceId = form.id;
     $("devPass").value = "";
     await refreshDevices();
+    // Changing the host/port/username clears the in-memory password: carrying it
+    // to a new endpoint is exactly how a credential would end up at the wrong PLC.
+    // Stop here and ask for it again instead of dialling without one.
+    if (saved && saved.passwordCleared) {
+      fillDeviceForm(deviceById(form.id));
+      setStatus("需要密码", "err");
+      toast(saved.message || "连接目标已变更，请重新输入密码后再连接", true);
+      $("devPass").focus();
+      return;
+    }
     await connectDevice(form.id);
     fillDeviceForm(deviceById(form.id));
   }

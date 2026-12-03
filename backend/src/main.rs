@@ -170,6 +170,7 @@ fn identity_for(conn: &ConnectionFields) -> IdentityToken {
 /// Establish a session, returning it (and the event-loop handle) without storing it.
 async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::task::JoinHandle<StatusCode>), String> {
     let url = endpoint_url(conn);
+    let pki = pki_dir()?;
     // Default: verify the server certificate against the (ephemeral) trust store. The
     // user must explicitly opt into `trust_server_certs` from the connection form for
     // endpoints that present a self-signed certificate, because accepting any certificate
@@ -177,7 +178,7 @@ async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::t
     let mut builder = ClientBuilder::new()
         .application_name("dbx-opcua-sidecar")
         .application_uri("urn:dbx:opcua-sidecar")
-        .pki_dir(pki_dir()?)
+        .pki_dir(pki.clone())
         .create_sample_keypair(true)
         .session_retry_limit(0); // fail fast on a bad endpoint
     if conn.trust_insecure {
@@ -193,6 +194,17 @@ async fn open_session(conn: &ConnectionFields) -> Result<(Arc<Session>, tokio::t
     let mut client = builder
         .client()
         .map_err(|e| format!("Failed to build OPC UA client: {:?}", e))?;
+    // The key pair is generated while building the client, and the crypto crate
+    // writes it with a plain file write — i.e. 0644 under a default umask, leaving
+    // the 0700 directory as the only protection for the private key. Tighten the
+    // tree now that it exists; a failure here must not block the connection.
+    if let Err(e) = paths::tighten_private_tree(&pki) {
+        log_err(format!(
+            "无法收紧 OPC UA 证书目录 {} 的权限（私钥可能对同机其他账户可读）：{}",
+            pki.display(),
+            e
+        ));
+    }
 
     // Bound the attempt that has no deadline of its own. Everything after this
     // point already runs under HANDSHAKE_TIMEOUT.
@@ -710,16 +722,72 @@ fn unreachable_workspace(conn_id: &str, url: &str, error: &str) -> Value {
     })
 }
 
+/// `connection/connect` deliberately reports an unreachable server as `Ok`
+/// (the workbench has to open even when the PLC is off), so every caller that
+/// needs a *usable* session has to look at `connected` instead of relying on the
+/// Ok/Err discriminant. Without this, `device/connect` and the MCP
+/// `connect_device` tool answered `connected: true` for a dead endpoint and the
+/// page happily kept browsing a session that was never created.
+pub(crate) fn checked_connect_result(result: &Value) -> Result<(), String> {
+    if result
+        .get("connected")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let endpoint = result.get("endpoint").and_then(Value::as_str).unwrap_or("");
+    let detail = result
+        .get("error")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| result.get("message").and_then(Value::as_str))
+        .unwrap_or("服务器无响应");
+    Err(if endpoint.is_empty() {
+        detail.to_string()
+    } else {
+        format!("无法连接 {}：{}", endpoint, detail)
+    })
+}
+
+/// Why a device is about to authenticate without a password, or `None`.
+///
+/// After a retarget the registry drops the in-memory secret (see
+/// [`devices::DeviceRegistry::configure`]), so the next connect sends a username
+/// with an empty password. The server answers with a bare `BadUserAccessDenied`;
+/// this turns that into an actionable hint.
+fn password_hint(devices: &devices::Devices, id: &str) -> Option<String> {
+    let guard = devices.lock().ok()?;
+    if !guard.awaits_password(id) {
+        return None;
+    }
+    Some(format!(
+        "设备 '{}' 使用用户名认证，但本次运行已没有可用的密码（可能刚修改过主机/端口/用户名）：请在工作台「设备」面板重新输入密码后再连接。",
+        id
+    ))
+}
+
 async fn handle_disconnect(params: &Value, sessions: &Sessions) -> Result<Value, String> {
     let id = extract_conn_id(params).ok_or_else(|| "Missing connection id".to_string())?;
-    let removed = {
-        let mut guard = sessions.lock().unwrap();
-        guard.remove(&id).map(|c| {
-            c._loop_handle.abort();
-            true
-        })
-    };
-    Ok(json!({ "success": true, "disconnected": removed.is_some(), "id": id }))
+    // A saved connection is only a workspace name: the live session lives under
+    // the *device* key (`device:<id>`) the page selected, so removing `id`
+    // directly found nothing, reported `disconnected:false` and left the event
+    // loop, its socket and the page binding running.
+    let key = resolve_session_key(&id);
+    let removed = sessions.lock().unwrap().remove(&key).map(|c| {
+        c._loop_handle.abort();
+        true
+    });
+    // The host closed this connection, so the binding must go with it. Leaving it
+    // behind makes a later `opcua/*` call resolve to a device session that no
+    // longer exists (or, worse, to one that was reopened by someone else).
+    unbind_active(&id, &key);
+    Ok(json!({
+        "success": true,
+        "disconnected": removed.is_some(),
+        "id": id,
+        "sessionId": key
+    }))
 }
 
 async fn handle_root(_params: &Value, _sessions: &Sessions) -> Result<Value, String> {
@@ -1108,15 +1176,32 @@ async fn dispatch(
                 .to_string();
             let out = {
                 let mut guard = devices.lock().unwrap();
-                guard.configure(params)?;
-                if params.get("password").is_some() || params.get("secret").is_some() {
+                let res = guard.configure(params)?;
+                let cleared = res
+                    .get("passwordCleared")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let supplied =
+                    params.get("password").is_some() || params.get("secret").is_some();
+                if supplied {
                     let pass = params
                         .get("password")
                         .or_else(|| params.get("secret"))
                         .and_then(Value::as_str);
                     guard.set_password(&id, pass)?;
                 }
-                guard.public_device(&id).unwrap_or(Value::Null)
+                let mut out = guard.public_device(&id).unwrap_or(Value::Null);
+                // A retarget dropped the memory password and this call did not
+                // supply a new one: the form has to say so, otherwise "leave the
+                // password box empty to keep it" is a lie and the next connect
+                // fails with BadUserAccessDenied for no visible reason.
+                if cleared && !supplied {
+                    out["passwordCleared"] = json!(true);
+                    out["message"] = json!(
+                        "连接目标（主机/端口/用户名/证书信任）已变更，内存中的密码已清除：请重新输入密码后再连接。"
+                    );
+                }
+                out
             };
             let key = format!("device:{}", id);
             if let Some(old) = sessions.lock().unwrap().remove(&key) {
@@ -1172,13 +1257,44 @@ async fn dispatch(
                 guard.endpoint(&id)?
             };
             match handle_connect(&device_params, sessions).await {
-                Ok(_) => Ok(json!({
-                    "success": true,
-                    "connected": true,
-                    "id": id,
-                    "connectionId": conn_id,
-                    "endpoint": endpoint
-                })),
+                Ok(result) => {
+                    // `handle_connect` answers Ok for an unreachable endpoint (that
+                    // is what keeps the workspace open), so the truth lives in
+                    // `connected`: reporting a hard `true` here made the page show
+                    // "已连接" and load roots for a session that was never created.
+                    if let Err(e) = checked_connect_result(&result) {
+                        // A failed connect must not keep a dead binding around.
+                        if !conn_id.is_empty() {
+                            unbind_active(&conn_id, &key);
+                        }
+                        let mut message = e;
+                        if let Some(hint) = password_hint(devices, &id) {
+                            message = format!("{}。{}", message, hint);
+                        }
+                        return Ok(json!({
+                            "success": false,
+                            "connected": false,
+                            "id": id,
+                            "connectionId": conn_id,
+                            "endpoint": endpoint,
+                            "message": message
+                        }));
+                    }
+                    let mut out = json!({
+                        "success": true,
+                        "connected": true,
+                        "id": id,
+                        "connectionId": conn_id,
+                        "endpoint": endpoint
+                    });
+                    // A remembered password that is not in memory any more (cleared
+                    // by a retarget) still connects as a user; say so instead of
+                    // letting the operator wonder why the PLC refuses.
+                    if let Some(hint) = password_hint(devices, &id) {
+                        out["warning"] = json!(hint);
+                    }
+                    Ok(out)
+                }
                 Err(e) => {
                     // A failed connect must not keep a dead binding around.
                     if !conn_id.is_empty() {
@@ -1188,6 +1304,7 @@ async fn dispatch(
                         "success": false,
                         "connected": false,
                         "id": id,
+                        "connectionId": conn_id,
                         "endpoint": endpoint,
                         "message": e
                     }))
@@ -1352,6 +1469,42 @@ mod tests {
         unbind_session_everywhere("device:plc-x");
         assert_eq!(resolve_session_key("ws-a"), "ws-a");
         assert_eq!(resolve_session_key("ws-b"), "ws-b");
+    }
+
+    /// Regression guard: the host's `connection/disconnect` used to key off the
+    /// DBX connection id, but a device session lives under `device:<id>`. It then
+    /// found nothing, answered `disconnected:false`, and left the event loop, its
+    /// socket and the page binding alive.
+    #[tokio::test]
+    async fn host_disconnect_targets_the_bound_device_session() {
+        let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
+        bind_active("ws-host-disconnect", "device:plc-host-disconnect");
+        let out = handle_disconnect(&json!({ "id": "ws-host-disconnect" }), &sessions)
+            .await
+            .expect("disconnect must not fail on a workspace id");
+        assert_eq!(out["sessionId"], json!("device:plc-host-disconnect"));
+        assert_eq!(out["id"], json!("ws-host-disconnect"));
+        // The binding has to go with the connection, otherwise a later `opcua/*`
+        // call resolves to a device session nobody owns any more.
+        assert_eq!(resolve_session_key("ws-host-disconnect"), "ws-host-disconnect");
+    }
+
+    /// `handle_connect` says Ok for an unreachable server on purpose; callers that
+    /// need a live session have to read `connected`, which is what the device and
+    /// MCP connect paths do now.
+    #[test]
+    fn connect_result_must_report_connected() {
+        let unreachable = unreachable_workspace(
+            "ws-offline",
+            "opc.tcp://127.0.0.1:1",
+            "Cannot connect to opc.tcp://127.0.0.1:1: connection refused",
+        );
+        let err = checked_connect_result(&unreachable).expect_err("must not pass as connected");
+        assert!(err.contains("127.0.0.1:1"), "{err}");
+        assert!(err.contains("connection refused"), "{err}");
+
+        let live = json!({ "success": true, "connected": true, "endpoint": "opc.tcp://10.0.0.1:4840" });
+        assert!(checked_connect_result(&live).is_ok());
     }
 
     /// A workspace connection carries no endpoint, so `connection/connect` must
