@@ -60,8 +60,8 @@ dbx-plugin package . --target windows-x64 --output-dir dist
 产物（未签名审核候选包）：
 
 ```
-dist/io.github.yuzhi.opcua-0.3.1-<target>.dbxp
-dist/io.github.yuzhi.opcua-0.3.1-<target>.artifact.json
+dist/io.github.yuzhi.opcua-0.3.3-<target>.dbxp
+dist/io.github.yuzhi.opcua-0.3.3-<target>.artifact.json
 ```
 
 ### 升级版本号（必须三处同步）
@@ -84,7 +84,7 @@ dist/io.github.yuzhi.opcua-0.3.1-<target>.artifact.json
 | Git 标签、Release 标题、`.dbx-store.json` 的 `releaseNotes` 首行 | `vX.Y.Z` | 面向人的展示名 |
 | 产物文件名（`.dbxp` / `.artifact.json`） | `<plugin-id>-X.Y.Z-<target>.dbxp` | `dbx-plugin` CLI 默认命名，**不要改名**：商店候选 URL 与签名工作流的逐字节校验都按这个名字生成 |
 
-即：包内与产物一律 `0.3.2`，凡是「说给人听」的地方统一 `v0.3.2`。
+即：包内与产物一律 `0.3.3`，凡是「说给人听」的地方统一 `v0.3.3`。
 
 本地安装测试：在 DBX 插件中心开启「允许安装未签名开发包」后安装该 `.dbxp`。
 
@@ -293,7 +293,7 @@ OPC UA 主机、端口、用户名、密码与「信任任意证书」都在**�
 | `write` | `write` | 标量写入：`confirm: true` 才下发（先读当前值，写后**回读比对**，结果 `outcome=verified`）；不确认只预览；也可用两阶段 `preview_token`；标 `destructiveHint: true` |
 | `write_many` | `write` | 批量标量写入（最多 100 点），`confirm: true` 才逐点下发并逐点回读比对，逐点独立结果 |
 | `add_device` | `write` | 新增自管设备（id/name/host/port/username/备注）；**不接受密码或 trust_insecure**；需 `confirm: true` |
-| `configure_device` | `write` | 修改非敏感配置；改连接参数会丢弃旧会话；需 `confirm: true` |
+| `configure_device` | `write` | 修改非敏感配置；改 host/port/username 会**清除内存中的密码**（需人在界面重填）并丢弃旧会话；需 `confirm: true` |
 | `list_devices` | `read` | 列出所有自管设备（不返回密码，只有 `hasPassword`）与连接状态 |
 | `remove_device` | `write` | 删除设备、断开会话并解除工作台绑定；需 `confirm: true` |
 | `connect_device` | `write` | 主动连接一个自管设备（读写也会按需自动连接）；需 `confirm: true` |
@@ -333,7 +333,7 @@ sidecar 给每个会话记录连接身份指纹（host/port/user/secret/trust �
 
 1. 第一次调用 `write` / `write_many` 只传业务参数（`node_id`+`value`，或 `items:[...]`），返回 `executed:false`、当前值、目标类型与 `preview_token`，**不下发到 PLC**。
 2. 第二次用完全相同的业务参数并附 `preview_token` 才真正写入；令牌 5 分钟有效、一次性，连接身份或任一参数变化即作废。
-3. 写入后立即回读该点并与写入值比对，`outcome` 只会是 `verified`（回读一致）、`verify_failed`（服务器接受但回读不一致）、`unverified`（回读失败，结果未知）或 `rejected`（服务器返回 Bad）。网络中断等**结果未知**的场景不会自动重试，提示先用 `read` 核对。
+3. 写入后立即回读该点并与写入值比对，`outcome` 只会是 `verified`（回读一致）、`verify_failed`（服务器接受但回读不一致）、`unverified`（回读失败，结果未知）或 `rejected`（服务器返回 Bad）。比对按数据类型进行：整数类型（含 Int64/UInt64）逐位精确比较，Float/Double 用各自精度下的明确容差，Boolean 按真值——不会把 9007199254740993 与 9007199254740992 当成同一个值。网络中断等**结果未知**的场景不会自动重试，提示先用 `read` 核对。
 4. `write_many` 逐点独立写入：每点各自回读比对，某点失败不影响其它点，返回 `results:[{ nodeId, outcome, requestedValue, readBack, writeResult }]` 与总体 `verified` / `outcome`。
 
 ### 结果治理

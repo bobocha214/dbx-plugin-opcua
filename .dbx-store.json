@@ -19,7 +19,7 @@
   "source": "https://github.com/bobocha214/dbx-plugin-opcua",
   "homepage": "https://github.com/bobocha214/dbx-plugin-opcua",
   "license": "MIT",
-  "releaseNotes": "v0.3.2 更新说明（含 0.3.1 的安全修复与 0.3.0 的全部功能）：\n\n离线可用性\n- 设备连不上不再挡住工作台：打开工作区（connection/connect）只表示页面可用，服务器是否可达单独在 connected 里报告。PLC 断电、IP 填错、证书不受信时页面照常打开，状态条说明原因并自动弹出「设备」面板，改完端点重新连接即可。0.3.1 遇到这种情况会直接打不开页面。\n- 拨号有 8 秒上限（端点发现加 TCP），不会再长时间卡住宿主；其后的握手仍单独限 10 秒。\n- 「测试连接」仍然如实报错：那一步问的就是能不能通，通不了不能报成功。\n\n构建与分发\n- 修复 Unix 写文件路径缺少 PermissionsExt 导入的问题：该分支只在 Linux/macOS 编译，导致 0.3.1 首次构建时四个 Unix 平台全部失败、Release 没有资产。\n- Cargo.lock 保留打包所需的一条 patch 记录；删掉它会让五个平台在打包步骤全部失败。\n- 新增 CI：每次提交在 ubuntu / windows / macos 上编译整个 crate 跑测试，并检查上述记录存在，编译问题落在提交上而不是发布标签上。\n\n0.3.1 的安全修复一并包含：设备密码不落盘、MCP 不接受任何凭据参数、写入做真正的写后回读比对、状态变更工具需 confirm、证书目录每用户私有 0700。最低 DBX 0.6.60 / Host API ^1.4.0。",
+  "releaseNotes": "v0.3.3 更新说明（第二轮安全审阅的修复，含 0.3.2 的离线可用性与 0.3.1 的安全修复）：\n\n设备与连接\n- 改连接目标即清除内存密码：主机、端口、用户名或「信任任意证书」任一变化，侧车立刻丢弃该设备的内存密码（返回 passwordCleared），之后不会再把它发到新端点，界面提示「需要密码」并聚焦密码框；只改名称/备注不影响密码。\n- 连接失败不再报成功：device/connect 与 MCP connect_device 在设备不可达时返回 connected:false 和真实原因，不再恒为 true（此前界面会显示已连接并去读根节点）。\n- connection/disconnect 现在按设备会话解析：工作区断开能真正移除 device:<id> 会话并解除绑定，不再残留事件循环。\n\n写入校验\n- 写后回读按数据类型精确比对：Int64/UInt64 走整数精确比较（此前经 f64，9007199254740993 与 ...992 会被误判 verified），Float 按 f32 精度、Double 相对容差 1e-12 比较，逐点输出 comparedAs 说明比较方式。\n\n其它\n- OPC UA 客户端私钥文件权限收紧到 0600（目录仍 0700）。\n- list_devices 不再向模型返回本机绝对路径。\n- add_device 说明改为「不接受 password / secret / trust_insecure」（username 是明文标识，可传）。\n- 设备密码不再 trim，带首尾空格的密码按原样使用。",
   "localizations": {
     "zh-CN": {
       "name": "OPC UA",
